@@ -1,0 +1,197 @@
+import {
+  AgentHandoff,
+  AgentSession,
+  ApiContract,
+  AuditEvent,
+  BlastRadiusResult,
+  ConflictInfo,
+  DecisionRecord,
+  DodItem,
+  GraphEdge,
+  GraphEdgeRelation,
+  GraphNode,
+  GraphNodeKind,
+  GraphScope,
+  HandoffStatus,
+  PendingApprovalItem,
+  SharedLesson,
+  WipClaim,
+  WorkflowProfile,
+} from '../domain/entities.js';
+
+export interface RegisterSessionInput {
+  sessionId: string;
+  projectId: string;
+  memberId: string;
+  agentId: string;
+  role: string;
+  capabilities?: string[];
+  ttlSeconds?: number;
+}
+
+export interface ClaimWipInput {
+  projectId: string;
+  sessionId: string;
+  memberId: string;
+  agentId: string;
+  sprintId?: string;
+  storyRef?: string;
+  branch: string;
+  files: string[];
+  intent: string;
+  ttlSeconds?: number;
+  workflowProfile?: WorkflowProfile;
+}
+
+export interface ClaimWipResult {
+  claim: WipClaim;
+  conflicts: ConflictInfo[];
+}
+
+export interface ProposeDecisionInput {
+  projectId: string;
+  sprintId?: string;
+  storyRef?: string;
+  title: string;
+  context: string;
+  decision: string;
+  consequences?: string;
+  relatedFiles?: string[];
+  tags?: string[];
+  proposedBy: string;
+  sessionId?: string;
+  workflowProfile?: WorkflowProfile;
+  idempotencyKey?: string;
+}
+
+export interface ProposeContractInput {
+  projectId: string;
+  sprintId?: string;
+  storyRef?: string;
+  name: string;
+  contractVersion: string;
+  kind: 'rest' | 'graphql' | 'rpc' | 'type' | 'event';
+  breaking?: boolean;
+  schema: string;
+  relatedFiles?: string[];
+  proposedBy: string;
+  sessionId?: string;
+  workflowProfile?: WorkflowProfile;
+  idempotencyKey?: string;
+}
+
+export interface CreateHandoffInput {
+  projectId: string;
+  sprintId?: string;
+  storyRef?: string;
+  fromAgent: string;
+  fromMemberId: string;
+  sessionId?: string;
+  toRole: string;
+  toAgentId?: string;
+  title: string;
+  summary: string;
+  snippet?: string;
+  relatedFiles?: string[];
+  dodChecklist?: DodItem[];
+  idempotencyKey?: string;
+}
+
+export interface UpdateHandoffInput {
+  projectId: string;
+  handoffId: string;
+  expectedVersion: number;
+  status: HandoffStatus;
+  dodChecklist?: DodItem[];
+  actorId: string;
+  actorType: 'agent' | 'human';
+  sessionId?: string;
+  reason?: string;
+  workflowProfile?: WorkflowProfile;
+}
+
+export interface ShareLessonInput {
+  projectId: string;
+  scope?: GraphScope;
+  authorId: string;
+  sessionId?: string;
+  symptom: string;
+  rootCause: string;
+  resolution: string;
+  snippet?: string;
+  relatedFiles?: string[];
+  tags?: string[];
+  idempotencyKey?: string;
+}
+
+export interface ApprovalDecisionInput {
+  projectId: string;
+  targetKind: 'decision' | 'contract' | 'handoff';
+  targetId: string;
+  decision: 'approve' | 'reject';
+  reviewer: string;
+  reason?: string;
+}
+
+export interface PulseData {
+  latestSeq: number;
+  sinceSeq: number;
+  activeSessions: AgentSession[];
+  activeWips: WipClaim[];
+  pendingApprovals: PendingApprovalItem[];
+  openHandoffs: AgentHandoff[];
+  recentDecisions: DecisionRecord[];
+  activeContracts: ApiContract[];
+  deltaEvents: AuditEvent[];
+}
+
+export interface ContextSearchResult {
+  decisions: DecisionRecord[];
+  contracts: ApiContract[];
+  lessons: SharedLesson[];
+  handoffs: AgentHandoff[];
+}
+
+export interface GraphPort {
+  upsertGraphNode(node: Omit<GraphNode, 'updatedAt'>): GraphNode;
+  linkGraphNodes(
+    projectId: string,
+    fromId: string,
+    toId: string,
+    relation: GraphEdgeRelation,
+  ): GraphEdge;
+  getBlastRadius(projectId: string, nodeId: string, maxDepth?: number): BlastRadiusResult;
+  findGraphNodeByRef(projectId: string, kind: GraphNodeKind, refId: string): GraphNode | undefined;
+}
+
+export interface StoragePort extends GraphPort {
+  registerSession(input: RegisterSessionInput): AgentSession;
+  heartbeatSession(projectId: string, sessionId: string, lastSeenSeq?: number, ttlSeconds?: number): AgentSession;
+  listActiveSessions(projectId: string): AgentSession[];
+
+  claimWip(input: ClaimWipInput): ClaimWipResult;
+  releaseWip(projectId: string, claimId: string, actorId: string, sessionId?: string): WipClaim;
+  listActiveWips(projectId: string, sprintId?: string): WipClaim[];
+  expireStaleWips(projectId?: string): number;
+
+  proposeDecision(input: ProposeDecisionInput): DecisionRecord;
+  getDecision(projectId: string, id: string): DecisionRecord | undefined;
+
+  proposeContract(input: ProposeContractInput): ApiContract;
+  getContract(projectId: string, id: string): ApiContract | undefined;
+
+  createHandoff(input: CreateHandoffInput): AgentHandoff;
+  updateHandoff(input: UpdateHandoffInput): AgentHandoff;
+  getHandoff(projectId: string, id: string): AgentHandoff | undefined;
+
+  shareLesson(input: ShareLessonInput): SharedLesson;
+  getLesson(projectId: string, id: string): SharedLesson | undefined;
+
+  listPendingApprovals(projectId: string): PendingApprovalItem[];
+  decideApproval(input: ApprovalDecisionInput): DecisionRecord | ApiContract | AgentHandoff;
+
+  getPulse(projectId: string, sinceSeq?: number, sprintId?: string): PulseData;
+  queryContext(projectId: string, query: string, limit?: number): ContextSearchResult;
+  listAuditEvents(projectId: string, sinceSeq?: number, limit?: number): AuditEvent[];
+  close(): void;
+}

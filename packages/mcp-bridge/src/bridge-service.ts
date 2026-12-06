@@ -1,0 +1,462 @@
+import path from 'node:path';
+import {
+  AgentHandoff,
+  ApiContract,
+  BlastRadiusResult,
+  ClaimWipResult,
+  ContextSearchResult,
+  DecisionRecord,
+  DodItem,
+  GraphNodeKind,
+  GraphScope,
+  HandoffStatus,
+  PrivacyGuard,
+  PrivacyMode,
+  PromptSanitizer,
+  PulseData,
+  SharedLesson,
+  Verbosity,
+  WipClaim,
+  normalizeRepoPath,
+  normalizeRepoPaths,
+} from '@synapse-mcp/core';
+import { SqliteStorage } from '@synapse-mcp/storage-sqlite';
+import { CircuitBreaker } from './harness/guardrails.js';
+import { ContextBudgeter } from './harness/context-budgeter.js';
+import { SessionStore } from './harness/session-store.js';
+import { readGitSnapshot } from './git-context.js';
+import { HubClient } from './hub-client.js';
+
+export interface BridgeServiceOptions {
+  repoRoot: string;
+  projectId: string;
+  hubUrl: string;
+  token: string;
+  memberId: string;
+  agentId: string;
+  role: string;
+  capabilities?: string[];
+  privacyMode?: PrivacyMode;
+  defaultSprintId?: string;
+  sessionKey?: string;
+  circuitBreakerMaxCalls?: number;
+}
+
+export class BridgeService {
+  private readonly client: HubClient;
+  private readonly sessionStore: SessionStore;
+  private readonly localGraph: SqliteStorage;
+  private readonly breaker: CircuitBreaker;
+  private readonly privacy: PrivacyGuard;
+  private readonly options: BridgeServiceOptions;
+
+  constructor(options: BridgeServiceOptions) {
+    this.options = options;
+    this.client = new HubClient(options.hubUrl, options.token);
+    this.sessionStore = new SessionStore(options.repoRoot, options.sessionKey ?? options.agentId);
+    const localDbPath = path.join(options.repoRoot, '.synapse', 'local-graph.db');
+    this.localGraph = new SqliteStorage(localDbPath);
+    this.breaker = new CircuitBreaker({
+      maxCallsPerWindow: options.circuitBreakerMaxCalls ?? 20,
+      windowMs: 60_000,
+    });
+    this.privacy = new PrivacyGuard(options.privacyMode ?? 'metadata-only');
+  }
+
+  getSessionId(): string {
+    return this.sessionStore.load().sessionId;
+  }
+
+  close(): void {
+    this.localGraph.close();
+  }
+
+  private async flushOutbox(): Promise<number> {
+    const state = this.sessionStore.load();
+    if (state.outbox.length === 0) return 0;
+
+    let flushed = 0;
+    const remaining = [];
+    for (const item of state.outbox) {
+      try {
+        await this.client.request(item.method, item.endpoint, item.body);
+        flushed += 1;
+      } catch {
+        remaining.push(item);
+      }
+    }
+    state.outbox = remaining;
+    this.sessionStore.save(state);
+    return flushed;
+  }
+
+  async resumeSession(params: { verbosity?: Verbosity; maxTokens?: number } = {}): Promise<{
+    sessionId: string;
+    branchChangedWarning?: string;
+    flushedOutboxCount: number;
+    degradedOffline: boolean;
+    pulseText: string;
+  }> {
+    this.breaker.checkAndRecord(`${this.getSessionId()}:resume_session`);
+    const state = this.sessionStore.load();
+    const git = readGitSnapshot(this.options.repoRoot);
+
+    let branchChangedWarning: string | undefined;
+    if (state.lastBranch && state.lastBranch !== git.branch && state.activeClaimIds.length > 0) {
+      branchChangedWarning = `Git branch changed from "${state.lastBranch}" to "${git.branch}" while ${state.activeClaimIds.length} WIP claim(s) remain active. Consider releasing stale claims.`;
+    }
+
+    try {
+      await this.client.request('POST', '/api/v1/sessions/register', {
+        sessionId: state.sessionId,
+        memberId: this.options.memberId,
+        agentId: this.options.agentId,
+        role: this.options.role,
+        capabilities: this.options.capabilities ?? [],
+      });
+      const flushedOutboxCount = await this.flushOutbox();
+      const pulse = await this.client.request<PulseData>(
+        'GET',
+        `/api/v1/pulse?sinceSeq=${state.lastSeenSeq}`,
+      );
+
+      state.lastSeenSeq = pulse.latestSeq;
+      state.lastBranch = git.branch;
+      state.cachedPulse = pulse;
+      this.sessionStore.save(state);
+
+      await this.client.request('POST', `/api/v1/sessions/${state.sessionId}/heartbeat`, {
+        lastSeenSeq: pulse.latestSeq,
+      });
+
+      return {
+        sessionId: state.sessionId,
+        branchChangedWarning,
+        flushedOutboxCount,
+        degradedOffline: false,
+        pulseText: ContextBudgeter.formatPulse(pulse, params),
+      };
+    } catch {
+      const fallbackPulse: PulseData = state.cachedPulse ?? {
+        latestSeq: state.lastSeenSeq,
+        sinceSeq: state.lastSeenSeq,
+        activeSessions: [],
+        activeWips: [],
+        pendingApprovals: [],
+        openHandoffs: [],
+        recentDecisions: [],
+        activeContracts: [],
+        deltaEvents: [],
+      };
+      return {
+        sessionId: state.sessionId,
+        branchChangedWarning,
+        flushedOutboxCount: 0,
+        degradedOffline: true,
+        pulseText: ContextBudgeter.formatPulse(fallbackPulse, params),
+      };
+    }
+  }
+
+  async getSprintPulse(params: {
+    sinceSeq?: number;
+    sprintId?: string;
+    verbosity?: Verbosity;
+    maxTokens?: number;
+  } = {}): Promise<string> {
+    const state = this.sessionStore.load();
+    this.breaker.checkAndRecord(`${state.sessionId}:get_sprint_pulse`);
+
+    const sinceSeq = params.sinceSeq ?? state.lastSeenSeq;
+    const query = new URLSearchParams({ sinceSeq: String(sinceSeq) });
+    if (params.sprintId) query.set('sprintId', params.sprintId);
+
+    try {
+      const pulse = await this.client.request<PulseData>('GET', `/api/v1/pulse?${query.toString()}`);
+      state.lastSeenSeq = Math.max(state.lastSeenSeq, pulse.latestSeq);
+      state.cachedPulse = pulse;
+      this.sessionStore.save(state);
+      return ContextBudgeter.formatPulse(pulse, {
+        verbosity: params.verbosity,
+        maxTokens: params.maxTokens,
+      });
+    } catch {
+      if (state.cachedPulse) {
+        return `[OFFLINE_CACHE]\n${ContextBudgeter.formatPulse(state.cachedPulse, params)}`;
+      }
+      throw new Error('Hub unreachable and no cached pulse available');
+    }
+  }
+
+  async getContextDetail(kind: 'decision' | 'contract' | 'handoff' | 'lesson', id: string): Promise<string> {
+    this.breaker.checkAndRecord(`${this.getSessionId()}:get_context_detail`);
+    if (kind === 'lesson') {
+      const localLesson = this.localGraph.getLesson(this.options.projectId, id);
+      if (localLesson) {
+        return PromptSanitizer.wrapUntrustedData(`local_${kind}_${id}`, localLesson, 6000);
+      }
+    }
+    const detail = await this.client.request<unknown>('GET', `/api/v1/context/${kind}/${id}`);
+    return PromptSanitizer.wrapUntrustedData(`team_${kind}_${id}`, detail, 6000);
+  }
+
+  async claimWip(params: {
+    files?: string[];
+    intent: string;
+    storyRef?: string;
+    sprintId?: string;
+    branch?: string;
+    ttlSeconds?: number;
+  }): Promise<ClaimWipResult> {
+    const state = this.sessionStore.load();
+    this.breaker.checkAndRecord(`${state.sessionId}:claim_wip`);
+
+    const git = readGitSnapshot(this.options.repoRoot);
+    const files = normalizeRepoPaths(
+      params.files && params.files.length > 0 ? params.files : git.modifiedFiles,
+    );
+    const branch = params.branch ?? git.branch;
+
+    const result = await this.client.request<ClaimWipResult>('POST', '/api/v1/wip', {
+      sessionId: state.sessionId,
+      memberId: this.options.memberId,
+      agentId: this.options.agentId,
+      sprintId: params.sprintId ?? this.options.defaultSprintId ?? 'sprint-1',
+      storyRef: params.storyRef,
+      branch,
+      files,
+      intent: this.privacy.sanitizeText(params.intent),
+      ttlSeconds: params.ttlSeconds,
+    });
+
+    state.activeClaimIds = [...new Set([...state.activeClaimIds, result.claim.id])];
+    state.lastBranch = branch;
+    this.sessionStore.save(state);
+    return result;
+  }
+
+  async releaseWip(claimId: string): Promise<WipClaim> {
+    const state = this.sessionStore.load();
+    this.breaker.checkAndRecord(`${state.sessionId}:release_wip`);
+
+    const released = await this.client.request<WipClaim>(
+      'DELETE',
+      `/api/v1/wip/${claimId}?actorId=${encodeURIComponent(this.options.agentId)}&sessionId=${encodeURIComponent(state.sessionId)}`,
+    );
+    state.activeClaimIds = state.activeClaimIds.filter((id) => id !== claimId);
+    this.sessionStore.save(state);
+    return released;
+  }
+
+  async proposeDecision(params: {
+    title: string;
+    context: string;
+    decision: string;
+    consequences?: string;
+    storyRef?: string;
+    relatedFiles?: string[];
+    tags?: string[];
+    idempotencyKey?: string;
+  }): Promise<DecisionRecord> {
+    const state = this.sessionStore.load();
+    this.breaker.checkAndRecord(`${state.sessionId}:propose_decision`);
+    return this.client.request<DecisionRecord>('POST', '/api/v1/decisions', {
+      ...params,
+      sprintId: this.options.defaultSprintId ?? 'sprint-1',
+      context: this.privacy.sanitizeText(params.context),
+      decision: this.privacy.sanitizeText(params.decision),
+      consequences: params.consequences ? this.privacy.sanitizeText(params.consequences) : undefined,
+      relatedFiles: normalizeRepoPaths(params.relatedFiles ?? []),
+      proposedBy: `${this.options.memberId}/${this.options.agentId}`,
+      sessionId: state.sessionId,
+    });
+  }
+
+  async proposeContract(params: {
+    name: string;
+    contractVersion: string;
+    kind: 'rest' | 'graphql' | 'rpc' | 'type' | 'event';
+    breaking?: boolean;
+    schema: string;
+    storyRef?: string;
+    relatedFiles?: string[];
+    idempotencyKey?: string;
+  }): Promise<ApiContract> {
+    const state = this.sessionStore.load();
+    this.breaker.checkAndRecord(`${state.sessionId}:propose_contract`);
+    return this.client.request<ApiContract>('POST', '/api/v1/contracts', {
+      ...params,
+      sprintId: this.options.defaultSprintId ?? 'sprint-1',
+      schema: this.privacy.sanitizeText(params.schema),
+      relatedFiles: normalizeRepoPaths(params.relatedFiles ?? []),
+      proposedBy: `${this.options.memberId}/${this.options.agentId}`,
+      sessionId: state.sessionId,
+    });
+  }
+
+  async sendAgentHandoff(params: {
+    toRole: string;
+    toAgentId?: string;
+    title: string;
+    summary: string;
+    snippet?: string;
+    storyRef?: string;
+    relatedFiles?: string[];
+    dodChecklist?: DodItem[];
+    idempotencyKey?: string;
+  }): Promise<AgentHandoff> {
+    const state = this.sessionStore.load();
+    this.breaker.checkAndRecord(`${state.sessionId}:send_agent_handoff`);
+    return this.client.request<AgentHandoff>('POST', '/api/v1/handoffs', {
+      ...params,
+      sprintId: this.options.defaultSprintId ?? 'sprint-1',
+      fromAgent: this.options.agentId,
+      fromMemberId: this.options.memberId,
+      sessionId: state.sessionId,
+      summary: this.privacy.sanitizeText(params.summary),
+      snippet: this.privacy.sanitizeSnippet(params.snippet),
+      relatedFiles: normalizeRepoPaths(params.relatedFiles ?? []),
+    });
+  }
+
+  async updateHandoff(params: {
+    handoffId: string;
+    expectedVersion: number;
+    status: HandoffStatus;
+    dodChecklist?: DodItem[];
+    reason?: string;
+  }): Promise<AgentHandoff> {
+    const state = this.sessionStore.load();
+    this.breaker.checkAndRecord(`${state.sessionId}:update_handoff`);
+    return this.client.request<AgentHandoff>('PATCH', `/api/v1/handoffs/${params.handoffId}`, {
+      expectedVersion: params.expectedVersion,
+      status: params.status,
+      dodChecklist: params.dodChecklist,
+      actorId: this.options.agentId,
+      actorType: 'agent',
+      sessionId: state.sessionId,
+      reason: params.reason,
+    });
+  }
+
+  async shareLesson(params: {
+    scope?: GraphScope;
+    symptom: string;
+    rootCause: string;
+    resolution: string;
+    snippet?: string;
+    relatedFiles?: string[];
+    tags?: string[];
+    idempotencyKey?: string;
+  }): Promise<{ queuedOffline: boolean; lesson?: SharedLesson; outboxId?: string }> {
+    const state = this.sessionStore.load();
+    this.breaker.checkAndRecord(`${state.sessionId}:share_lesson`);
+
+    const scope: GraphScope = params.scope ?? 'team';
+    const payload = {
+      authorId: `${this.options.memberId}/${this.options.agentId}`,
+      sessionId: state.sessionId,
+      symptom: this.privacy.sanitizeText(params.symptom),
+      rootCause: this.privacy.sanitizeText(params.rootCause),
+      resolution: this.privacy.sanitizeText(params.resolution),
+      snippet: this.privacy.sanitizeSnippet(params.snippet),
+      relatedFiles: normalizeRepoPaths(params.relatedFiles ?? []),
+      tags: params.tags ?? [],
+      idempotencyKey: params.idempotencyKey,
+    };
+
+    if (scope === 'local') {
+      const lesson = this.localGraph.shareLesson({
+        ...payload,
+        projectId: this.options.projectId,
+        scope: 'local',
+      });
+      return { queuedOffline: false, lesson };
+    }
+
+    try {
+      const lesson = await this.client.request<SharedLesson>('POST', '/api/v1/lessons', payload);
+      return { queuedOffline: false, lesson };
+    } catch {
+      const entry = this.sessionStore.enqueueOutbox({
+        endpoint: '/api/v1/lessons',
+        method: 'POST',
+        body: payload,
+      });
+      return { queuedOffline: true, outboxId: entry.id };
+    }
+  }
+
+  async queryContext(params: {
+    query: string;
+    scope?: 'local' | 'team' | 'both';
+    verbosity?: Verbosity;
+    maxTokens?: number;
+    limit?: number;
+  }): Promise<string> {
+    this.breaker.checkAndRecord(`${this.getSessionId()}:query_context`);
+    const scope = params.scope ?? 'both';
+    const limit = params.limit ?? 10;
+
+    let teamResult: ContextSearchResult = { decisions: [], contracts: [], lessons: [], handoffs: [] };
+    if (scope === 'team' || scope === 'both') {
+      const qs = new URLSearchParams({ q: params.query, limit: String(limit) });
+      teamResult = await this.client.request<ContextSearchResult>(
+        'GET',
+        `/api/v1/context/search?${qs.toString()}`,
+      );
+    }
+
+    let localLessons: SharedLesson[] = [];
+    if (scope === 'local' || scope === 'both') {
+      localLessons = this.localGraph.queryContext(this.options.projectId, params.query, limit).lessons;
+    }
+
+    const merged: ContextSearchResult = {
+      decisions: teamResult.decisions,
+      contracts: teamResult.contracts,
+      handoffs: teamResult.handoffs,
+      lessons: [...localLessons, ...teamResult.lessons],
+    };
+
+    return ContextBudgeter.formatSearch(merged, {
+      verbosity: params.verbosity,
+      maxTokens: params.maxTokens,
+    });
+  }
+
+  async queryImpact(params: {
+    kind: GraphNodeKind;
+    refId: string;
+    depth?: number;
+    scope?: 'local' | 'team' | 'both';
+  }): Promise<{ team?: BlastRadiusResult; local?: BlastRadiusResult }> {
+    this.breaker.checkAndRecord(`${this.getSessionId()}:query_impact`);
+    const normalizedRef = params.kind === 'file' ? normalizeRepoPath(params.refId) : params.refId;
+    const depth = params.depth ?? 2;
+    const scope = params.scope ?? 'both';
+    const output: { team?: BlastRadiusResult; local?: BlastRadiusResult } = {};
+
+    if (scope === 'team' || scope === 'both') {
+      const qs = new URLSearchParams({
+        kind: params.kind,
+        refId: normalizedRef,
+        depth: String(depth),
+      });
+      output.team = await this.client.request<BlastRadiusResult>('GET', `/api/v1/graph/impact?${qs.toString()}`);
+    }
+
+    if (scope === 'local' || scope === 'both') {
+      const localNode = this.localGraph.findGraphNodeByRef(
+        this.options.projectId,
+        params.kind,
+        normalizedRef,
+      );
+      output.local = localNode
+        ? this.localGraph.getBlastRadius(this.options.projectId, localNode.id, depth)
+        : { rootNodeId: `${params.kind}:${normalizedRef}`, maxDepth: depth, impacted: [] };
+    }
+
+    return output;
+  }
+}

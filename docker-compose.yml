@@ -1,0 +1,19 @@
+services:
+  synapse-hub:
+    build: .
+    ports:
+      - "4747:4747"
+    environment:
+      SYNAPSE_HOST: "0.0.0.0"
+      SYNAPSE_PORT: "4747"
+      SYNAPSE_DB_PATH: "/data/hub.db"
+      SYNAPSE_PROJECT_ID: "${SYNAPSE_PROJECT_ID:-my-team-project}"
+      SYNAPSE_TOKEN: "${SYNAPSE_TOKEN:-change-this-team-token}"
+      SYNAPSE_PRIVACY_MODE: "${SYNAPSE_PRIVACY_MODE:-metadata-only}"
+      SYNAPSE_WORKFLOW_PROFILE: "${SYNAPSE_WORKFLOW_PROFILE:-balanced}"
+    volumes:
+      - synapse-data:/data
+    restart: unless-stopped
+
+volumes:
+  synapse-data:

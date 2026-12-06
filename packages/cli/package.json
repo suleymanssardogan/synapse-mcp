@@ -1,0 +1,27 @@
+{
+  "name": "@synapse-mcp/cli",
+  "version": "0.1.0",
+  "description": "CLI for Synapse MCP: init multi-IDE adapters, start hub, HITL approve/reject, audit, doctor",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "synapse": "./dist/bin.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b"
+  },
+  "dependencies": {
+    "@synapse-mcp/core": "*",
+    "@synapse-mcp/server": "*",
+    "@synapse-mcp/storage-sqlite": "*",
+    "commander": "^13.1.0"
+  }
+}

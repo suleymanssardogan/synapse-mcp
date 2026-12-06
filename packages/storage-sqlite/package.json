@@ -1,0 +1,21 @@
+{
+  "name": "@synapse-mcp/storage-sqlite",
+  "version": "0.1.0",
+  "description": "Local-first ACID SQLite storage, monotonic seq, optimistic locking, and Property Graph adapter",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b"
+  },
+  "dependencies": {
+    "@synapse-mcp/core": "*"
+  }
+}

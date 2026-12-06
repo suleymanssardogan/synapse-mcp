@@ -1,0 +1,25 @@
+{
+  "name": "@synapse-mcp/server",
+  "version": "0.1.0",
+  "description": "Self-hosted Synapse Hub: Fastify REST, SSE event stream, HITL approvals, and A2A endpoints",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "start": "node ./dist/bin.js"
+  },
+  "dependencies": {
+    "@synapse-mcp/core": "*",
+    "@synapse-mcp/storage-sqlite": "*",
+    "fastify": "^5.2.1",
+    "zod": "^3.24.2"
+  }
+}

@@ -1,0 +1,177 @@
+export const MIGRATION_001_INIT = `
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  version INTEGER PRIMARY KEY,
+  applied_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  session_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  member_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  capabilities_json TEXT NOT NULL DEFAULT '[]',
+  last_seen_seq INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active',
+  updated_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, session_id)
+);
+
+CREATE TABLE IF NOT EXISTS wip_claims (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  member_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  sprint_id TEXT NOT NULL,
+  story_ref TEXT,
+  branch TEXT NOT NULL,
+  files_json TEXT NOT NULL,
+  intent TEXT NOT NULL,
+  status TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  seq INTEGER NOT NULL,
+  updated_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wip_project_status ON wip_claims(project_id, status);
+
+CREATE TABLE IF NOT EXISTS decisions (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  sprint_id TEXT NOT NULL,
+  story_ref TEXT,
+  title TEXT NOT NULL,
+  context TEXT NOT NULL,
+  decision TEXT NOT NULL,
+  consequences TEXT,
+  related_files_json TEXT NOT NULL DEFAULT '[]',
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  seq INTEGER NOT NULL,
+  proposed_by TEXT NOT NULL,
+  approved_by TEXT,
+  rejection_reason TEXT,
+  idempotency_key TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_decisions_project_status ON decisions(project_id, status);
+
+CREATE TABLE IF NOT EXISTS contracts (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  sprint_id TEXT NOT NULL,
+  story_ref TEXT,
+  name TEXT NOT NULL,
+  contract_version TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  breaking INTEGER NOT NULL DEFAULT 0,
+  schema_text TEXT NOT NULL,
+  related_files_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  seq INTEGER NOT NULL,
+  proposed_by TEXT NOT NULL,
+  approved_by TEXT,
+  rejection_reason TEXT,
+  idempotency_key TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_contracts_project_status ON contracts(project_id, status);
+
+CREATE TABLE IF NOT EXISTS handoffs (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  sprint_id TEXT NOT NULL,
+  story_ref TEXT,
+  from_agent TEXT NOT NULL,
+  from_member_id TEXT NOT NULL,
+  to_role TEXT NOT NULL,
+  to_agent_id TEXT,
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  snippet TEXT,
+  related_files_json TEXT NOT NULL DEFAULT '[]',
+  dod_checklist_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  seq INTEGER NOT NULL,
+  approved_by TEXT,
+  rejection_reason TEXT,
+  idempotency_key TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_handoffs_project_status ON handoffs(project_id, status);
+
+CREATE TABLE IF NOT EXISTS lessons (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'team',
+  author_id TEXT NOT NULL,
+  symptom TEXT NOT NULL,
+  root_cause TEXT NOT NULL,
+  resolution TEXT NOT NULL,
+  snippet TEXT,
+  related_files_json TEXT NOT NULL DEFAULT '[]',
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  seq INTEGER NOT NULL,
+  idempotency_key TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_lessons_project ON lessons(project_id);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id TEXT NOT NULL UNIQUE,
+  project_id TEXT NOT NULL,
+  actor_type TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  session_id TEXT,
+  action TEXT NOT NULL,
+  target_kind TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  payload_hash TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  timestamp TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_project_seq ON audit_events(project_id, seq);
+
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+  project_id TEXT NOT NULL,
+  entity_kind TEXT NOT NULL,
+  idem_key TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, entity_kind, idem_key)
+);
+
+CREATE TABLE IF NOT EXISTS graph_nodes (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  ref_id TEXT NOT NULL,
+  label TEXT NOT NULL,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  updated_at TEXT NOT NULL,
+  UNIQUE (project_id, kind, ref_id)
+);
+CREATE INDEX IF NOT EXISTS idx_graph_nodes_project ON graph_nodes(project_id, kind);
+
+CREATE TABLE IF NOT EXISTS graph_edges (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  from_id TEXT NOT NULL,
+  to_id TEXT NOT NULL,
+  relation TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE (project_id, from_id, to_id, relation)
+);
+CREATE INDEX IF NOT EXISTS idx_graph_edges_from ON graph_edges(project_id, from_id);
+CREATE INDEX IF NOT EXISTS idx_graph_edges_to ON graph_edges(project_id, to_id);
+`;
