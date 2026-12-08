@@ -67,6 +67,11 @@ node packages/cli/dist/bin.js doctor
 
 ## Development & Verification
 
+See [Coordination contract v1](docs/COORDINATION_CONTRACT_V1.md) for the exact
+guarantees, executable two-client acceptance scenario, compatibility notes and
+independent IDE-agent pilot criteria. WIP conflicts are advisory warnings; agents
+must honor them before editing files.
+
 ```bash
 npm run build
 npm run typecheck
