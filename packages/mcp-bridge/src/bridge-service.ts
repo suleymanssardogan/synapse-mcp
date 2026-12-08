@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import {
   AgentHandoff,
   ApiContract,
@@ -15,6 +16,7 @@ import {
   PromptSanitizer,
   PulseData,
   SharedLesson,
+  SynapseError,
   Verbosity,
   WipClaim,
   normalizeRepoPath,
@@ -23,9 +25,9 @@ import {
 import { SqliteStorage } from '@synapse-mcp/storage-sqlite';
 import { CircuitBreaker } from './harness/guardrails.js';
 import { ContextBudgeter } from './harness/context-budgeter.js';
-import { SessionStore } from './harness/session-store.js';
+import { LocalSessionState, SessionStore } from './harness/session-store.js';
 import { readGitSnapshot } from './git-context.js';
-import { HubClient } from './hub-client.js';
+import { HubClient, isHubNetworkError } from './hub-client.js';
 
 export interface BridgeServiceOptions {
   repoRoot: string;
@@ -67,33 +69,58 @@ export class BridgeService {
     return this.sessionStore.load().sessionId;
   }
 
+  getLocalState(): LocalSessionState {
+    return this.sessionStore.load();
+  }
+
+  mutateLocalState(mutator: (state: LocalSessionState) => void): LocalSessionState {
+    const state = this.sessionStore.load();
+    mutator(state);
+    this.sessionStore.save(state);
+    return state;
+  }
+
   close(): void {
+    this.sessionStore.release();
     this.localGraph.close();
   }
 
-  private async flushOutbox(): Promise<number> {
+  private async flushOutbox(): Promise<{ flushedOutboxCount: number; deadLetteredCount: number }> {
     const state = this.sessionStore.load();
-    if (state.outbox.length === 0) return 0;
+    if (state.outbox.length === 0) {
+      return { flushedOutboxCount: 0, deadLetteredCount: 0 };
+    }
 
-    let flushed = 0;
+    let flushedOutboxCount = 0;
+    let deadLetteredCount = 0;
     const remaining = [];
     for (const item of state.outbox) {
       try {
         await this.client.request(item.method, item.endpoint, item.body);
-        flushed += 1;
-      } catch {
-        remaining.push(item);
+        flushedOutboxCount += 1;
+      } catch (err) {
+        if (isHubNetworkError(err)) {
+          // Transient connectivity error: keep in outbox for next reconnect
+          remaining.push(item);
+        } else if (err instanceof SynapseError && err.statusCode >= 400 && err.statusCode < 500) {
+          // Permanent client/validation error (poison message): move to dead-letter queue
+          state.deadLetter.push({ ...item, error: `${err.code}: ${err.message}` });
+          deadLetteredCount += 1;
+        } else {
+          remaining.push(item);
+        }
       }
     }
     state.outbox = remaining;
     this.sessionStore.save(state);
-    return flushed;
+    return { flushedOutboxCount, deadLetteredCount };
   }
 
   async resumeSession(params: { verbosity?: Verbosity; maxTokens?: number } = {}): Promise<{
     sessionId: string;
     branchChangedWarning?: string;
     flushedOutboxCount: number;
+    deadLetteredCount: number;
     degradedOffline: boolean;
     pulseText: string;
   }> {
@@ -114,16 +141,17 @@ export class BridgeService {
         role: this.options.role,
         capabilities: this.options.capabilities ?? [],
       });
-      const flushedOutboxCount = await this.flushOutbox();
+      const { flushedOutboxCount, deadLetteredCount } = await this.flushOutbox();
       const pulse = await this.client.request<PulseData>(
         'GET',
         `/api/v1/pulse?sinceSeq=${state.lastSeenSeq}`,
       );
 
-      state.lastSeenSeq = pulse.latestSeq;
-      state.lastBranch = git.branch;
-      state.cachedPulse = pulse;
-      this.sessionStore.save(state);
+      const refreshedState = this.sessionStore.load();
+      refreshedState.lastSeenSeq = pulse.latestSeq;
+      refreshedState.lastBranch = git.branch;
+      refreshedState.cachedPulse = pulse;
+      this.sessionStore.save(refreshedState);
 
       await this.client.request('POST', `/api/v1/sessions/${state.sessionId}/heartbeat`, {
         lastSeenSeq: pulse.latestSeq,
@@ -133,10 +161,15 @@ export class BridgeService {
         sessionId: state.sessionId,
         branchChangedWarning,
         flushedOutboxCount,
+        deadLetteredCount,
         degradedOffline: false,
         pulseText: ContextBudgeter.formatPulse(pulse, params),
       };
-    } catch {
+    } catch (err) {
+      // Never swallow auth (401/403) or validation (400) errors as "offline"!
+      if (!isHubNetworkError(err)) {
+        throw err;
+      }
       const fallbackPulse: PulseData = state.cachedPulse ?? {
         latestSeq: state.lastSeenSeq,
         sinceSeq: state.lastSeenSeq,
@@ -152,6 +185,7 @@ export class BridgeService {
         sessionId: state.sessionId,
         branchChangedWarning,
         flushedOutboxCount: 0,
+        deadLetteredCount: 0,
         degradedOffline: true,
         pulseText: ContextBudgeter.formatPulse(fallbackPulse, params),
       };
@@ -180,7 +214,10 @@ export class BridgeService {
         verbosity: params.verbosity,
         maxTokens: params.maxTokens,
       });
-    } catch {
+    } catch (err) {
+      if (!isHubNetworkError(err)) {
+        throw err;
+      }
       if (state.cachedPulse) {
         return `[OFFLINE_CACHE]\n${ContextBudgeter.formatPulse(state.cachedPulse, params)}`;
       }
@@ -287,7 +324,7 @@ export class BridgeService {
     return this.client.request<ApiContract>('POST', '/api/v1/contracts', {
       ...params,
       sprintId: this.options.defaultSprintId ?? 'sprint-1',
-      schema: this.privacy.sanitizeText(params.schema),
+      schema: this.privacy.sanitizeStructured(params.schema),
       relatedFiles: normalizeRepoPaths(params.relatedFiles ?? []),
       proposedBy: `${this.options.memberId}/${this.options.agentId}`,
       sessionId: state.sessionId,
@@ -333,7 +370,6 @@ export class BridgeService {
       status: params.status,
       dodChecklist: params.dodChecklist,
       actorId: this.options.agentId,
-      actorType: 'agent',
       sessionId: state.sessionId,
       reason: params.reason,
     });
@@ -353,6 +389,8 @@ export class BridgeService {
     this.breaker.checkAndRecord(`${state.sessionId}:share_lesson`);
 
     const scope: GraphScope = params.scope ?? 'team';
+    // Always attach an idempotency key so offline outbox retries are deterministically deduplicated
+    const idempotencyKey = params.idempotencyKey ?? `les_${randomUUID()}`;
     const payload = {
       authorId: `${this.options.memberId}/${this.options.agentId}`,
       sessionId: state.sessionId,
@@ -362,7 +400,7 @@ export class BridgeService {
       snippet: this.privacy.sanitizeSnippet(params.snippet),
       relatedFiles: normalizeRepoPaths(params.relatedFiles ?? []),
       tags: params.tags ?? [],
-      idempotencyKey: params.idempotencyKey,
+      idempotencyKey,
     };
 
     if (scope === 'local') {
@@ -377,7 +415,11 @@ export class BridgeService {
     try {
       const lesson = await this.client.request<SharedLesson>('POST', '/api/v1/lessons', payload);
       return { queuedOffline: false, lesson };
-    } catch {
+    } catch (err) {
+      // Only queue into outbox on transient network failure; surface 4xx validation/auth errors immediately
+      if (!isHubNetworkError(err)) {
+        throw err;
+      }
       const entry = this.sessionStore.enqueueOutbox({
         endpoint: '/api/v1/lessons',
         method: 'POST',
@@ -454,7 +496,7 @@ export class BridgeService {
       );
       output.local = localNode
         ? this.localGraph.getBlastRadius(this.options.projectId, localNode.id, depth)
-        : { rootNodeId: `${params.kind}:${normalizedRef}`, maxDepth: depth, impacted: [] };
+        : { rootNodeId: `${params.kind}:${normalizedRef}`, maxDepth: depth, impacted: [], truncated: false };
     }
 
     return output;

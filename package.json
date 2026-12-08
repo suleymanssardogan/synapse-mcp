@@ -6,7 +6,7 @@
   "license": "MIT",
   "type": "module",
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.5.0"
   },
   "workspaces": [
     "packages/*"
@@ -15,6 +15,7 @@
     "build": "npm run build --workspaces --if-present",
     "typecheck": "tsc -b tsconfig.json --noEmit",
     "lint": "eslint packages/*/src packages/*/test --ext .ts",
+    "pretest": "npm run build",
     "test": "vitest run",
     "test:watch": "vitest",
     "clean": "rm -rf packages/*/dist *.tsbuildinfo packages/*/*.tsbuildinfo"

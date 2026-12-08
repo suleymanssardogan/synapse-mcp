@@ -29,11 +29,13 @@ describe('CLI End-to-End: init, status, approve, reject, audit, doctor', () => {
   it('runs full HITL approval, rejection, status, audit, and doctor lifecycle', async () => {
     const dir = makeTempDir();
     const storage = new SqliteStorage(':memory:');
-    const token = 'cli-e2e-token-12345';
+    const agentToken = 'cli-e2e-agent-token-12345';
+    const adminToken = 'cli-e2e-admin-token-12345';
 
     const app = createHubServer({
       storage,
-      token,
+      agentToken,
+      adminToken,
       projectId: 'cli-proj',
       workflowProfile: 'strict-agile',
       privacyMode: 'metadata-only',
@@ -45,7 +47,8 @@ describe('CLI End-to-End: init, status, approve, reject, audit, doctor', () => {
         cwd: dir,
         projectId: 'cli-proj',
         hubUrl,
-        token,
+        agentToken,
+        adminToken,
         workflowProfile: 'strict-agile',
         privacyMode: 'metadata-only',
       });

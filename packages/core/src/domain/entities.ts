@@ -57,17 +57,28 @@ export const GraphEdgeRelationSchema = z.enum([
 ]);
 export type GraphEdgeRelation = z.infer<typeof GraphEdgeRelationSchema>;
 
+// Committable project config. Contains NO secrets; tokens live in credentials outside the repo.
 export const SynapseConfigSchema = z.object({
   schemaVersion: z.literal(1).default(1),
   projectId: z.string().min(1).max(128),
   hubUrl: z.string().url().default('http://127.0.0.1:4747'),
-  token: z.string().min(8),
   privacyMode: PrivacyModeSchema.default('metadata-only'),
   workflowProfile: WorkflowProfileSchema.default('balanced'),
   defaultSprintId: z.string().min(1).max(64).default('sprint-1'),
   defaultWipTtlSeconds: z.number().int().min(60).max(86400).default(1800),
 });
 export type SynapseConfig = z.infer<typeof SynapseConfigSchema>;
+
+export const MIN_TOKEN_LENGTH = 16;
+
+// Per-user secrets. agentToken is given to coding agents; adminToken is for humans only (HITL).
+export const SynapseCredentialsSchema = z.object({
+  agentToken: z.string().min(MIN_TOKEN_LENGTH),
+  adminToken: z.string().min(MIN_TOKEN_LENGTH).optional(),
+});
+export type SynapseCredentials = z.infer<typeof SynapseCredentialsSchema>;
+
+export type ActorRole = 'agent' | 'admin';
 
 export const AgentSessionSchema = z.object({
   sessionId: z.string().min(1).max(128),
@@ -256,7 +267,17 @@ export interface BlastRadiusResult {
   rootNodeId: string;
   maxDepth: number;
   impacted: BlastRadiusItem[];
+  truncated: boolean;
 }
+
+export interface BlastRadiusOptions {
+  /** Include rejected / superseded / archived nodes (and traverse through them). Default false. */
+  includeInactive?: boolean;
+  /** Maximum number of impacted nodes returned. Default 100, max 500. */
+  limit?: number;
+}
+
+export const INACTIVE_GRAPH_STATUSES = ['rejected', 'superseded', 'archived'] as const;
 
 export interface PendingApprovalItem {
   kind: 'decision' | 'contract' | 'handoff';

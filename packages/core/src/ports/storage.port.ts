@@ -3,6 +3,7 @@ import {
   AgentSession,
   ApiContract,
   AuditEvent,
+  BlastRadiusOptions,
   BlastRadiusResult,
   ConflictInfo,
   DecisionRecord,
@@ -46,6 +47,16 @@ export interface ClaimWipInput {
 export interface ClaimWipResult {
   claim: WipClaim;
   conflicts: ConflictInfo[];
+}
+
+export interface ReleaseWipInput {
+  projectId: string;
+  claimId: string;
+  actorId: string;
+  /** Session releasing the claim. Must own the claim unless `force` is set. */
+  sessionId?: string;
+  /** Admin override: release a claim owned by another session. */
+  force?: boolean;
 }
 
 export interface ProposeDecisionInput {
@@ -153,14 +164,19 @@ export interface ContextSearchResult {
 }
 
 export interface GraphPort {
-  upsertGraphNode(node: Omit<GraphNode, 'updatedAt'>): GraphNode;
+  upsertGraphNode(node: Omit<GraphNode, 'id' | 'updatedAt'>): GraphNode;
   linkGraphNodes(
     projectId: string,
     fromId: string,
     toId: string,
     relation: GraphEdgeRelation,
   ): GraphEdge;
-  getBlastRadius(projectId: string, nodeId: string, maxDepth?: number): BlastRadiusResult;
+  getBlastRadius(
+    projectId: string,
+    nodeId: string,
+    maxDepth?: number,
+    options?: BlastRadiusOptions,
+  ): BlastRadiusResult;
   findGraphNodeByRef(projectId: string, kind: GraphNodeKind, refId: string): GraphNode | undefined;
 }
 
@@ -170,7 +186,7 @@ export interface StoragePort extends GraphPort {
   listActiveSessions(projectId: string): AgentSession[];
 
   claimWip(input: ClaimWipInput): ClaimWipResult;
-  releaseWip(projectId: string, claimId: string, actorId: string, sessionId?: string): WipClaim;
+  releaseWip(input: ReleaseWipInput): WipClaim;
   listActiveWips(projectId: string, sprintId?: string): WipClaim[];
   expireStaleWips(projectId?: string): number;
 

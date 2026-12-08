@@ -26,10 +26,12 @@ describe('E2E scripted multi-agent harness, Dual-Layer Graph & CLI init', () => 
     const repoA = makeTempDir();
     const repoB = makeTempDir();
     const storage = new SqliteStorage(':memory:');
-    const token = 'e2e-test-token-1234';
+    const token = 'e2e-agent-token-12345678';
+    const adminToken = 'e2e-admin-token-12345678';
     const app = createHubServer({
       storage,
-      token,
+      agentToken: token,
+      adminToken,
       projectId: 'capstone-2026',
       privacyMode: 'metadata-only',
       workflowProfile: 'balanced',

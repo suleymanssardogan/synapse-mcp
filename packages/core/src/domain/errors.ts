@@ -44,6 +44,12 @@ export class UnauthorizedError extends SynapseError {
   }
 }
 
+export class ForbiddenError extends SynapseError {
+  constructor(message = 'Forbidden', details?: Record<string, unknown>) {
+    super('FORBIDDEN', message, 403, details);
+  }
+}
+
 export class CircuitBreakerOpenError extends SynapseError {
   constructor(toolName: string, retryAfterMs: number) {
     super(

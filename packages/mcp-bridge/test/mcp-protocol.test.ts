@@ -26,10 +26,12 @@ describe('MCP Protocol & Stdio Hygiene Full Tests', () => {
   it('exposes all 12 MCP tools and resources over real MCP JSON-RPC Client/Server transport', async () => {
     const repo = makeTempDir();
     const storage = new SqliteStorage(':memory:');
-    const token = 'proto-test-token-999';
+    const token = 'proto-agent-token-999999';
+    const adminToken = 'proto-admin-token-999999';
     const hub = createHubServer({
       storage,
-      token,
+      agentToken: token,
+      adminToken,
       projectId: 'proto-proj',
       workflowProfile: 'balanced',
     });
@@ -159,10 +161,11 @@ describe('MCP Protocol & Stdio Hygiene Full Tests', () => {
   it('queues lessons offline in outbox and flushes deterministically upon reconnect', async () => {
     const repo = makeTempDir();
     const storage = new SqliteStorage(':memory:');
-    const token = 'offline-sync-token-123';
+    const token = 'offline-agent-token-12345';
+    const adminToken = 'offline-admin-token-12345';
 
     // Pick a free port by binding & closing briefly, or start hub after offline write
-    const hub1 = createHubServer({ storage, token, projectId: 'offline-proj' });
+    const hub1 = createHubServer({ storage, agentToken: token, adminToken, projectId: 'offline-proj' });
     const url = await hub1.listen({ host: '127.0.0.1', port: 0 });
     const parsedUrl = new URL(url);
     const port = Number(parsedUrl.port);
@@ -190,7 +193,7 @@ describe('MCP Protocol & Stdio Hygiene Full Tests', () => {
       expect(queued.outboxId).toBeDefined();
 
       // Bring Hub back online on same port
-      const hub2 = createHubServer({ storage, token, projectId: 'offline-proj' });
+      const hub2 = createHubServer({ storage, agentToken: token, adminToken, projectId: 'offline-proj' });
       await hub2.listen({ host: '127.0.0.1', port });
 
       try {

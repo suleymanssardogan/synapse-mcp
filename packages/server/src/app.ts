@@ -1,9 +1,13 @@
 import Fastify, { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { timingSafeEqual } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { z } from 'zod';
 import {
+  ActorRole,
+  AgentHandoff,
   GraphNodeKindSchema,
   HandoffStatusSchema,
+  MIN_TOKEN_LENGTH,
   PrivacyGuard,
   PrivacyMode,
   StoragePort,
@@ -14,11 +18,41 @@ import {
 
 export interface HubServerOptions {
   storage: StoragePort;
-  token: string;
+  /** Token issued to coding agents (cannot approve HITL items or force-release WIP). */
+  agentToken: string;
+  /** Token held by human reviewers (required for HITL approvals and force-release). */
+  adminToken: string;
   projectId: string;
   privacyMode?: PrivacyMode;
   workflowProfile?: WorkflowProfile;
   logger?: boolean;
+}
+
+const WEAK_TOKENS = new Set([
+  'synapse-dev-token-change-me',
+  'change-this-team-token',
+  'changeme',
+  'secret',
+  'password',
+]);
+
+function assertStrongToken(name: string, value: string): void {
+  if (!value || value.length < MIN_TOKEN_LENGTH || WEAK_TOKENS.has(value.toLowerCase())) {
+    throw new Error(
+      `${name} must be at least ${MIN_TOKEN_LENGTH} characters and not a known default placeholder`,
+    );
+  }
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) {
+    // Run a dummy equal-length compare to avoid leaking length via timing
+    timingSafeEqual(bufA, bufA);
+    return false;
+  }
+  return timingSafeEqual(bufA, bufB);
 }
 
 const RegisterSessionBody = z.object({
@@ -96,7 +130,7 @@ const UpdateHandoffBody = z.object({
   status: HandoffStatusSchema,
   dodChecklist: z.array(z.object({ item: z.string().min(1), verified: z.boolean() })).optional(),
   actorId: z.string().min(1),
-  actorType: z.enum(['agent', 'human']).default('agent'),
+  // Note: any client-supplied actorType is ignored; server derives actorType from token role.
   sessionId: z.string().optional(),
   reason: z.string().optional(),
 });
@@ -120,7 +154,7 @@ const ApprovalDecideBody = z.object({
   reason: z.string().max(500).optional(),
 });
 
-const A2ATaskSendBody = z.object({
+const A2ARestTaskSendBody = z.object({
   id: z.string().optional(),
   fromAgent: z.string().min(1),
   fromMemberId: z.string().default('external-a2a'),
@@ -133,8 +167,96 @@ const A2ATaskSendBody = z.object({
   dodChecklist: z.array(z.object({ item: z.string().min(1), verified: z.boolean().default(false) })).optional(),
 });
 
+const JsonRpcRequestBody = z.object({
+  jsonrpc: z.literal('2.0'),
+  id: z.union([z.string(), z.number(), z.null()]).optional(),
+  method: z.string().min(1),
+  params: z.record(z.unknown()).optional(),
+});
+
+const A2AMessageSendParams = z.object({
+  message: z.object({
+    role: z.string().default('user'),
+    messageId: z.string().min(1).optional(),
+    kind: z.literal('message').optional(),
+    parts: z.array(
+      z.object({
+        kind: z.string(),
+        text: z.string().optional(),
+      }),
+    ).min(1),
+  }),
+  metadata: z
+    .object({
+      fromAgent: z.string().optional(),
+      fromMemberId: z.string().optional(),
+      toRole: z.string().optional(),
+      toAgentId: z.string().optional(),
+      title: z.string().optional(),
+      storyRef: z.string().optional(),
+      relatedFiles: z.array(z.string()).optional(),
+    })
+    .optional(),
+});
+
+const A2ATasksGetParams = z.object({
+  id: z.string().min(1),
+});
+
+function mapHandoffStatusToA2A(status: AgentHandoff['status']): string {
+  switch (status) {
+    case 'open':
+      return 'submitted';
+    case 'in_progress':
+      return 'working';
+    case 'pending_approval':
+      return 'input-required';
+    case 'done':
+      return 'completed';
+    case 'rejected':
+      return 'rejected';
+  }
+}
+
+function toA2ATask(handoff: AgentHandoff) {
+  return {
+    id: handoff.id,
+    contextId: handoff.sprintId,
+    kind: 'task',
+    status: {
+      state: mapHandoffStatusToA2A(handoff.status),
+      timestamp: handoff.updatedAt,
+    },
+    metadata: {
+      title: handoff.title,
+      fromAgent: handoff.fromAgent,
+      toRole: handoff.toRole,
+      toAgentId: handoff.toAgentId,
+      storyRef: handoff.storyRef,
+      version: handoff.version,
+      seq: handoff.seq,
+    },
+    artifacts: [
+      {
+        name: 'handoff-summary',
+        parts: [{ kind: 'text', text: handoff.summary }],
+      },
+    ],
+  };
+}
+
+interface AuthedRequest extends FastifyRequest {
+  actorRole?: ActorRole;
+}
+
 export function createHubServer(options: HubServerOptions): FastifyInstance {
-  const { storage, token, projectId } = options;
+  assertStrongToken('agentToken', options.agentToken);
+  assertStrongToken('adminToken', options.adminToken);
+  if (safeEqual(options.agentToken, options.adminToken)) {
+    throw new Error('agentToken and adminToken must be distinct');
+  }
+
+  const { storage, agentToken, adminToken, projectId } = options;
   const privacy = new PrivacyGuard(options.privacyMode ?? 'metadata-only');
   const workflowProfile: WorkflowProfile = WorkflowProfileSchema.parse(
     options.workflowProfile ?? 'balanced',
@@ -165,6 +287,58 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
     });
   });
 
+  const buildAgentCard = (req: FastifyRequest) => {
+    const host = req.headers.host ?? '127.0.0.1:4747';
+    const proto = (req.headers['x-forwarded-proto'] as string | undefined) ?? 'http';
+    const base = `${proto}://${host}`;
+    return {
+      name: `Synapse Hub (${projectId})`,
+      description:
+        'Deterministic Shared Context MCP + A2A Harness Hub for multi-agent software engineering teams.',
+      url: `${base}/a2a`,
+      version: '0.1.0',
+      protocolVersion: '0.3.0',
+      preferredTransport: 'JSONRPC',
+      defaultInputModes: ['text/plain', 'application/json'],
+      defaultOutputModes: ['text/plain', 'application/json'],
+      capabilities: {
+        streaming: true,
+        pushNotifications: false,
+        stateTransitionHistory: true,
+      },
+      securitySchemes: {
+        bearerAuth: { type: 'http', scheme: 'bearer' },
+      },
+      security: [{ bearerAuth: [] }],
+      skills: [
+        {
+          id: 'wip-coordination',
+          name: 'WIP Lease & Conflict Detection',
+          description: 'Claim and release repository file leases with deterministic conflict detection.',
+          tags: ['wip', 'conflicts', 'coordination'],
+        },
+        {
+          id: 'handoff-routing',
+          name: 'A2A Handoff & DoD Verification',
+          description: 'Route tasks between agents with optimistic locking and Definition of Done gates.',
+          tags: ['a2a', 'handoff', 'agile'],
+        },
+        {
+          id: 'graph-impact',
+          name: 'Deterministic Graph Blast Radius',
+          description: 'Compute bounded 1-3 hop impact analysis across files, decisions, contracts, and lessons.',
+          tags: ['graph', 'impact', 'memory'],
+        },
+        {
+          id: 'hitl-governance',
+          name: 'Human-in-the-Loop Contract & Decision Approval',
+          description: 'Enforce admin-only human approval gates on breaking contracts and architectural decisions.',
+          tags: ['hitl', 'governance', 'approvals'],
+        },
+      ],
+    };
+  };
+
   // Public health endpoint
   app.get('/health', async () => ({
     status: 'ok',
@@ -174,46 +348,109 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
     timestamp: new Date().toISOString(),
   }));
 
-  // Public A2A Agent Card (/.well-known/agent.json)
-  app.get('/.well-known/agent.json', async () => ({
-    name: `Synapse Hub (${projectId})`,
-    description:
-      'Deterministic Shared Context MCP + A2A Harness Hub for multi-agent software engineering teams.',
-    version: '0.1.0',
-    protocol: 'a2a/1.0',
-    capabilities: {
-      streaming: true,
-      pushNotifications: false,
-      stateTransitionHistory: true,
-      humanInTheLoop: true,
-    },
-    authentication: {
-      schemes: ['bearer'],
-    },
-    endpoints: {
-      tasksSend: '/api/v1/a2a/tasks/send',
-      tasksGet: '/api/v1/a2a/tasks/{id}',
-      eventsSse: '/api/v1/events',
-      pulse: '/api/v1/pulse',
-    },
-    skills: [
-      { id: 'wip-coordination', name: 'WIP Lease & Conflict Detection' },
-      { id: 'handoff-routing', name: 'A2A Handoff & DoD Verification' },
-      { id: 'graph-impact', name: 'Deterministic Graph Blast Radius' },
-      { id: 'hitl-governance', name: 'Human-in-the-Loop Contract & Decision Approval' },
-    ],
-  }));
+  // Public A2A Agent Card (both spec-current /.well-known/agent-card.json and legacy /.well-known/agent.json)
+  app.get('/.well-known/agent-card.json', async (req) => buildAgentCard(req));
+  app.get('/.well-known/agent.json', async (req) => buildAgentCard(req));
 
-  const requireAuth = async (req: FastifyRequest, reply: FastifyReply) => {
+  const authenticate = async (req: AuthedRequest, reply: FastifyReply) => {
     const authHeader = req.headers.authorization;
-    if (!authHeader || authHeader !== `Bearer ${token}`) {
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
       return reply.status(401).send({ error: 'UNAUTHORIZED', message: 'Invalid or missing Bearer token' });
+    }
+    const candidate = authHeader.slice('Bearer '.length);
+    if (safeEqual(candidate, adminToken)) {
+      req.actorRole = 'admin';
+      return;
+    }
+    if (safeEqual(candidate, agentToken)) {
+      req.actorRole = 'agent';
+      return;
+    }
+    return reply.status(401).send({ error: 'UNAUTHORIZED', message: 'Invalid or missing Bearer token' });
+  };
+
+  const requireAdmin = async (req: AuthedRequest, reply: FastifyReply) => {
+    if (req.actorRole !== 'admin') {
+      return reply.status(403).send({
+        error: 'FORBIDDEN',
+        message: 'Human admin token is required for this operation',
+      });
     }
   };
 
+  // Standard A2A JSON-RPC 2.0 endpoint
+  app.post('/a2a', { preHandler: authenticate }, async (req: AuthedRequest, reply) => {
+    const parsed = JsonRpcRequestBody.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Invalid JSON-RPC 2.0 Request' },
+      });
+    }
+    const { id = null, method, params } = parsed.data;
+
+    if (method === 'message/send') {
+      const p = A2AMessageSendParams.safeParse(params ?? {});
+      if (!p.success) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32602, message: 'Invalid params for message/send', data: p.error.flatten() },
+        };
+      }
+      const text = p.data.message.parts
+        .map((part) => part.text ?? '')
+        .filter(Boolean)
+        .join('\n')
+        .trim();
+      const meta = p.data.metadata ?? {};
+      const handoff = storage.createHandoff({
+        projectId,
+        storyRef: meta.storyRef,
+        fromAgent: meta.fromAgent ?? 'external-a2a',
+        fromMemberId: meta.fromMemberId ?? 'external-a2a',
+        toRole: meta.toRole ?? 'developer',
+        toAgentId: meta.toAgentId,
+        title: meta.title ?? (text.slice(0, 80) || 'A2A Task'),
+        summary: privacy.sanitizeText(text || 'A2A message'),
+        relatedFiles: meta.relatedFiles,
+        idempotencyKey: p.data.message.messageId,
+      });
+      events.emit('event', { type: 'a2a.task.created', data: handoff });
+      return { jsonrpc: '2.0', id, result: toA2ATask(handoff) };
+    }
+
+    if (method === 'tasks/get') {
+      const p = A2ATasksGetParams.safeParse(params ?? {});
+      if (!p.success) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32602, message: 'Invalid params for tasks/get' },
+        };
+      }
+      const handoff = storage.getHandoff(projectId, p.data.id);
+      if (!handoff) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32001, message: `Task "${p.data.id}" not found` },
+        };
+      }
+      return { jsonrpc: '2.0', id, result: toA2ATask(handoff) };
+    }
+
+    return {
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32601, message: `Method "${method}" not found` },
+    };
+  });
+
   // Protected /api/v1 routes
   app.register(async (api) => {
-    api.addHook('preHandler', requireAuth);
+    api.addHook('preHandler', authenticate);
 
     // ---- Sessions ----
     api.post('/sessions/register', async (req) => {
@@ -273,10 +510,23 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
       return result;
     });
 
-    api.delete('/wip/:id', async (req) => {
+    api.delete('/wip/:id', async (req: AuthedRequest, reply) => {
       const { id } = req.params as { id: string };
-      const q = req.query as { actorId?: string; sessionId?: string };
-      const released = storage.releaseWip(projectId, id, q.actorId ?? 'unknown', q.sessionId);
+      const q = req.query as { actorId?: string; sessionId?: string; force?: string };
+      const force = q.force === 'true' || q.force === '1';
+      if (force && req.actorRole !== 'admin') {
+        return reply.status(403).send({
+          error: 'FORBIDDEN',
+          message: 'Only admin token may force-release another session WIP claim',
+        });
+      }
+      const released = storage.releaseWip({
+        projectId,
+        claimId: id,
+        actorId: q.actorId ?? 'unknown',
+        sessionId: q.sessionId,
+        force,
+      });
       events.emit('event', { type: 'wip.released', data: released });
       return released;
     });
@@ -302,7 +552,7 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
       const record = storage.proposeContract({
         ...body,
         projectId,
-        schema: privacy.sanitizeText(body.schema),
+        schema: privacy.sanitizeStructured(body.schema),
         workflowProfile,
       });
       events.emit('event', { type: 'contract.proposed', data: record });
@@ -322,11 +572,14 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
       return record;
     });
 
-    api.patch('/handoffs/:id', async (req) => {
+    api.patch('/handoffs/:id', async (req: AuthedRequest) => {
       const { id } = req.params as { id: string };
       const body = UpdateHandoffBody.parse(req.body);
+      // Security: actorType is NEVER trusted from client body; it is derived strictly from token role.
+      const actorType = req.actorRole === 'admin' ? 'human' : 'agent';
       const updated = storage.updateHandoff({
         ...body,
+        actorType,
         projectId,
         handoffId: id,
         workflowProfile,
@@ -351,10 +604,10 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
       return record;
     });
 
-    // ---- HITL Approvals ----
+    // ---- HITL Approvals (ADMIN ONLY for decisions) ----
     api.get('/approvals/pending', async () => storage.listPendingApprovals(projectId));
 
-    api.post('/approvals/:id/decide', async (req) => {
+    api.post('/approvals/:id/decide', { preHandler: requireAdmin }, async (req) => {
       const { id } = req.params as { id: string };
       const body = ApprovalDecideBody.parse(req.body);
       const result = storage.decideApproval({
@@ -365,27 +618,40 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
         reviewer: body.reviewer,
         reason: body.reason,
       });
-      events.emit('event', { type: 'approval.resolved', data: { targetKind: body.targetKind, id, decision: body.decision } });
+      events.emit('event', {
+        type: 'approval.resolved',
+        data: { targetKind: body.targetKind, id, decision: body.decision },
+      });
       return result;
     });
 
     // ---- Graph Blast Radius ----
     api.get('/graph/impact', async (req, reply) => {
-      const q = req.query as { kind?: string; refId?: string; nodeId?: string; depth?: string };
+      const q = req.query as {
+        kind?: string;
+        refId?: string;
+        nodeId?: string;
+        depth?: string;
+        limit?: string;
+        includeInactive?: string;
+      };
       const depth = q.depth ? Number.parseInt(q.depth, 10) || 2 : 2;
+      const limit = q.limit ? Number.parseInt(q.limit, 10) || 100 : 100;
+      const includeInactive = q.includeInactive === 'true' || q.includeInactive === '1';
+
       let targetNodeId = q.nodeId;
       if (!targetNodeId && q.kind && q.refId) {
         const parsedKind = GraphNodeKindSchema.parse(q.kind);
         const node = storage.findGraphNodeByRef(projectId, parsedKind, q.refId);
         if (!node) {
-          return { rootNodeId: `${q.kind}:${q.refId}`, maxDepth: depth, impacted: [] };
+          return { rootNodeId: `${q.kind}:${q.refId}`, maxDepth: depth, impacted: [], truncated: false };
         }
         targetNodeId = node.id;
       }
       if (!targetNodeId) {
         return reply.status(400).send({ error: 'VALIDATION_ERROR', message: 'Provide nodeId or (kind + refId)' });
       }
-      return storage.getBlastRadius(projectId, targetNodeId, depth);
+      return storage.getBlastRadius(projectId, targetNodeId, depth, { limit, includeInactive });
     });
 
     // ---- Audit Log ----
@@ -396,9 +662,9 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
       return storage.listAuditEvents(projectId, sinceSeq, limit);
     });
 
-    // ---- A2A Standard Task Endpoints ----
+    // ---- Convenience REST A2A Task Endpoints ----
     api.post('/a2a/tasks/send', async (req) => {
-      const body = A2ATaskSendBody.parse(req.body);
+      const body = A2ARestTaskSendBody.parse(req.body);
       const handoff = storage.createHandoff({
         projectId,
         storyRef: body.storyRef,
@@ -438,6 +704,7 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
 
     // ---- SSE Live Event Stream ----
     api.get('/events', async (req, reply) => {
+      reply.hijack();
       reply.raw.writeHead(200, {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
@@ -453,7 +720,6 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
       req.raw.on('close', () => {
         events.off('event', onEvent);
       });
-      return reply;
     });
   }, { prefix: '/api/v1' });
 

@@ -15,11 +15,12 @@ Coding agents (Cursor, Antigravity, Claude Code, VS Code Copilot) are powerful i
 
 `synapse-mcp` wraps probabilistic coding agents in a **deterministic engineering harness**:
 - **Deterministic State Machines & Optimistic Locking:** Invalid transitions and stale updates are rejected deterministically.
-- **Dual-Layer Graph Brain:** Personal local graph (`.synapse/local-graph.db`) + shared team graph (`graph_nodes` / `graph_edges`) with 1–3 hop recursive Blast Radius (`query_impact`).
+- **Dual-Layer Graph Brain:** Personal local graph (`.synapse/local-graph.db`) + shared team graph (`graph_nodes` / `graph_edges`) with bounded 1–3 hop BFS Blast Radius (`query_impact`).
 - **Context Window Engineering:** Monotonic `seq` Delta Sync (`sinceSeq`), Progressive Disclosure (`compact | normal | full` + `get_context_detail`), and `maxTokens` budgeting.
-- **Multi-Session & Multi-Agent Aware:** Distinct `memberId + sessionId + agentId + role` identities, `.synapse/state-*.json` checkpoints, TTL lease expiry, and A2A `/.well-known/agent.json` + `/api/v1/a2a/tasks/send`.
+- **Multi-Session & Multi-Agent Aware:** Distinct `memberId + sessionId + agentId + role` identities with concurrent slot locking, `.synapse/state-*.json` checkpoints, TTL lease expiry, and standard **A2A JSON-RPC 2.0** (`/.well-known/agent-card.json`, `POST /a2a` for `message/send` and `tasks/get`).
+- **Role-Based HITL Security:** Distinct `agentToken` (for coding agents) and `adminToken` (for human reviewers, stored `0600` outside the repo in `~/.synapse/credentials/`). Agents cannot self-approve proposals or spoof `actorType: "human"`.
 - **Workflow Profiles & Multi-IDE Adapters:** `strict-agile`, `balanced`, and `flow` profiles; auto-generates `AGENTS.md`, `.cursor/rules/synapse.mdc`, `CLAUDE.md`, and `.github/copilot-instructions.md`.
-- **Privacy & Security by Design:** `metadata-only` (default) or `full-context` (opt-in with Secret Redactor), plus `<untrusted_team_data>` wrapping against indirect prompt injection.
+- **Privacy & Security Guard Rails:** `metadata-only` (default) drops `snippet` fields, strips fenced code blocks from prose, and redacts common secret patterns; `full-context` (opt-in) retains redacted snippets. All shared team data is wrapped in `<untrusted_team_data>` delimiters. See [SECURITY.md](./SECURITY.md) for boundaries.
 
 ---
 

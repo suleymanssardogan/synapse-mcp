@@ -23,6 +23,7 @@ program
   .description('Initialize .synapse.json and multi-IDE harness rule adapters')
   .option('-p, --project <id>', 'Project ID')
   .option('--hub-url <url>', 'Hub URL', 'http://127.0.0.1:4747')
+  .option('--agent-token <token>', 'Join an existing team project with a shared agent token (no admin privileges)')
   .option('--privacy <mode>', 'Privacy mode: metadata-only | full-context', 'metadata-only')
   .option('--profile <profile>', 'Workflow profile: strict-agile | balanced | flow', 'balanced')
   .option('--ides <list>', 'Comma-separated IDE adapters: agents-md,cursor,claude,copilot', 'agents-md,cursor,claude,copilot')
@@ -35,11 +36,13 @@ program
       cwd: process.cwd(),
       projectId: opts.project,
       hubUrl: opts.hubUrl,
+      agentToken: opts.agentToken,
       privacyMode: opts.privacy as PrivacyMode,
       workflowProfile: opts.profile as WorkflowProfile,
       adapters,
     });
     console.log(`Initialized ${result.configPath}`);
+    console.log(`Stored credentials (0600, outside repo): ${result.credentialsFile}`);
     console.log(`Generated harness adapters: ${result.writtenAdapters.join(', ')}`);
     console.log('\nAdd this to your MCP client config:\n');
     console.log(JSON.stringify(result.mcpConfig, null, 2));

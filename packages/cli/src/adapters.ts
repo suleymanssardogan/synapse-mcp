@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { PrivacyMode, WorkflowProfile } from '@synapse-mcp/core';
 
 export type IdeAdapter = 'agents-md' | 'cursor' | 'claude' | 'copilot';
@@ -19,7 +20,7 @@ export function renderCanonicalHarnessRules(opts: HarnessRuleOptions): string {
   const hitlRule =
     opts.workflowProfile === 'flow'
       ? '- Workflow profile is `flow`: proposals auto-activate for rapid iteration.'
-      : '- Workflow profile enforces Human-in-the-Loop (HITL): breaking contracts and architectural decisions enter `pending_approval` until a human runs `synapse approve <id>`.';
+      : '- Workflow profile enforces Human-in-the-Loop (HITL): breaking contracts and architectural decisions enter `pending_approval` until a human with the admin token runs `synapse approve <kind> <id>`.';
 
   return `# Synapse MCP Agent Harness Rules (${opts.projectId})
 
@@ -77,12 +78,19 @@ export function writeIdeAdapters(
   return written;
 }
 
+function resolveBridgeBinPath(): string {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  // Works from both packages/cli/src (vitest) and packages/cli/dist (compiled CLI)
+  const monorepoRoot = path.resolve(here, '..', '..', '..');
+  return path.join(monorepoRoot, 'packages', 'mcp-bridge', 'dist', 'bin.js');
+}
+
 export function generateMcpConfigSnippet(repoRoot: string): Record<string, unknown> {
   return {
     mcpServers: {
       synapse: {
-        command: 'npx',
-        args: ['-y', '@synapse-mcp/mcp-bridge'],
+        command: 'node',
+        args: [resolveBridgeBinPath()],
         env: {
           SYNAPSE_REPO_ROOT: repoRoot,
           SYNAPSE_AGENT_ROLE: 'developer',

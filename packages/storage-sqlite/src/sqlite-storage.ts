@@ -7,6 +7,7 @@ import {
   ApprovalDecisionInput,
   AuditEvent,
   BlastRadiusItem,
+  BlastRadiusOptions,
   BlastRadiusResult,
   ClaimWipInput,
   ClaimWipResult,
@@ -16,18 +17,22 @@ import {
   CreateHandoffInput,
   DecisionRecord,
   DodItem,
+  ForbiddenError,
   GraphEdge,
   GraphEdgeRelation,
   GraphNode,
   GraphNodeKind,
   GraphScope,
   HandoffStatus,
+  INACTIVE_GRAPH_STATUSES,
+  InvalidStateTransitionError,
   NotFoundError,
   PendingApprovalItem,
   ProposeContractInput,
   ProposeDecisionInput,
   PulseData,
   RegisterSessionInput,
+  ReleaseWipInput,
   ShareLessonInput,
   SharedLesson,
   StoragePort,
@@ -40,7 +45,7 @@ import {
   normalizeRepoPaths,
   resolveInitialGovernanceStatus,
 } from '@synapse-mcp/core';
-import { MIGRATION_001_INIT } from './migrations.js';
+import { MIGRATIONS } from './migrations.js';
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -67,19 +72,39 @@ export class SqliteStorage implements StoragePort {
   }
 
   private runMigrations(): void {
-    this.db.exec(MIGRATION_001_INIT);
-    const existing = this.db
-      .prepare('SELECT version FROM schema_migrations WHERE version = 1')
-      .get() as SqlRow | undefined;
-    if (!existing) {
-      this.db
-        .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?)')
-        .run(nowIso());
+    this.db.exec(
+      'CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)',
+    );
+    const applied = new Set(
+      (this.db.prepare('SELECT version FROM schema_migrations').all() as SqlRow[]).map((r) =>
+        Number(r.version),
+      ),
+    );
+    for (const migration of MIGRATIONS) {
+      if (applied.has(migration.version)) continue;
+      this.withTransaction(() => {
+        this.db.exec(migration.sql);
+        this.db
+          .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)')
+          .run(migration.version, nowIso());
+      });
     }
   }
 
+  private txDepth = 0;
+
+  /** Nesting-safe: inner calls join the outer transaction instead of issuing a second BEGIN. */
   private withTransaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) {
+      this.txDepth += 1;
+      try {
+        return fn();
+      } finally {
+        this.txDepth -= 1;
+      }
+    }
     this.db.exec('BEGIN IMMEDIATE');
+    this.txDepth = 1;
     try {
       const result = fn();
       this.db.exec('COMMIT');
@@ -87,7 +112,63 @@ export class SqliteStorage implements StoragePort {
     } catch (err) {
       this.db.exec('ROLLBACK');
       throw err;
+    } finally {
+      this.txDepth = 0;
     }
+  }
+
+  private nodeId(projectId: string, kind: GraphNodeKind, refId: string): string {
+    const digest = createHash('sha1').update(`${projectId}\u0000${kind}\u0000${refId}`).digest('hex');
+    return `node_${kind}_${digest.slice(0, 16)}`;
+  }
+
+  /** Keep graph metadata in sync with governance state so the Graph Brain never serves stale status. */
+  private syncGraphStatus(projectId: string, kind: GraphNodeKind, refId: string, status: string): void {
+    this.db
+      .prepare(
+        `UPDATE graph_nodes SET metadata_json = json_set(metadata_json, '$.status', ?), updated_at = ?
+         WHERE project_id = ? AND kind = ? AND ref_id = ?`,
+      )
+      .run(status, nowIso(), projectId, kind, refId);
+  }
+
+  /** Supersede every other active version of a contract, through the state machine and the audit log. */
+  private supersedeOlderContracts(projectId: string, name: string, newId: string, actorId: string): void {
+    const older = this.db
+      .prepare(
+        `SELECT * FROM contracts WHERE project_id = ? AND name = ? AND id != ? AND status = 'active'`,
+      )
+      .all(projectId, name, newId) as SqlRow[];
+    const newNode = this.findGraphNodeByRef(projectId, 'contract', newId);
+    for (const row of older) {
+      const old = this.mapContract(row);
+      assertGovernanceTransition('contract', old.status, 'superseded');
+      const seq = this.appendAudit({
+        projectId,
+        actorType: 'system',
+        actorId,
+        action: 'contract.superseded',
+        targetKind: 'contract',
+        targetId: old.id,
+        payload: { supersededBy: newId },
+        summary: `Contract "${old.name}@${old.contractVersion}" superseded by ${newId}`,
+      });
+      this.db
+        .prepare(
+          `UPDATE contracts SET status = 'superseded', version = ?, seq = ?, updated_at = ?
+           WHERE project_id = ? AND id = ? AND version = ?`,
+        )
+        .run(old.version + 1, seq, nowIso(), projectId, old.id, old.version);
+      this.syncGraphStatus(projectId, 'contract', old.id, 'superseded');
+      const oldNode = this.findGraphNodeByRef(projectId, 'contract', old.id);
+      if (newNode && oldNode) {
+        this.linkGraphNodesInternal(projectId, newNode.id, oldNode.id, 'supersedes');
+      }
+    }
+  }
+
+  private static escapeLike(input: string): string {
+    return input.replace(/[\\%_]/g, (ch) => `\\${ch}`);
   }
 
   private appendAudit(params: {
@@ -221,13 +302,18 @@ export class SqliteStorage implements StoragePort {
         )
         .run(nextSeq, updatedAt, expiresAt, projectId, sessionId);
 
-      // Refresh active WIP leases owned by this session
-      this.db
+      // Refresh active WIP leases owned by this session, each with its OWN ttl.
+      const ownedWips = this.db
         .prepare(
-          `UPDATE wip_claims SET expires_at = ?, updated_at = ?
-           WHERE project_id = ? AND session_id = ? AND status = 'active'`,
+          `SELECT id, ttl_seconds FROM wip_claims WHERE project_id = ? AND session_id = ? AND status = 'active'`,
         )
-        .run(expiresAt, updatedAt, projectId, sessionId);
+        .all(projectId, sessionId) as SqlRow[];
+      const refresh = this.db.prepare(
+        `UPDATE wip_claims SET expires_at = ?, updated_at = ? WHERE project_id = ? AND id = ?`,
+      );
+      for (const w of ownedWips) {
+        refresh.run(addSecondsIso(Number(w.ttl_seconds)), updatedAt, projectId, String(w.id));
+      }
 
       return this.mapSession({ ...row, last_seen_seq: nextSeq, status: 'active', updated_at: updatedAt, expires_at: expiresAt });
     });
@@ -246,15 +332,40 @@ export class SqliteStorage implements StoragePort {
   // ---- WIP Claims & Conflicts ----
 
   expireStaleWips(projectId?: string): number {
-    const now = nowIso();
-    const res = projectId
-      ? this.db
-          .prepare(`UPDATE wip_claims SET status = 'expired', updated_at = ? WHERE project_id = ? AND status = 'active' AND expires_at <= ?`)
-          .run(now, projectId, now)
-      : this.db
-          .prepare(`UPDATE wip_claims SET status = 'expired', updated_at = ? WHERE status = 'active' AND expires_at <= ?`)
-          .run(now, now);
-    return Number(res.changes);
+    return this.withTransaction(() => {
+      const now = nowIso();
+      const stale = (
+        projectId
+          ? this.db
+              .prepare(`SELECT * FROM wip_claims WHERE project_id = ? AND status = 'active' AND expires_at <= ?`)
+              .all(projectId, now)
+          : this.db
+              .prepare(`SELECT * FROM wip_claims WHERE status = 'active' AND expires_at <= ?`)
+              .all(now)
+      ) as SqlRow[];
+
+      for (const row of stale) {
+        const wip = this.mapWip(row);
+        const seq = this.appendAudit({
+          projectId: wip.projectId,
+          actorType: 'system',
+          actorId: 'ttl-reaper',
+          sessionId: wip.sessionId,
+          action: 'wip.expired',
+          targetKind: 'wip',
+          targetId: wip.id,
+          payload: { files: wip.files, expiresAt: wip.expiresAt },
+          summary: `WIP ${wip.id} (${wip.memberId}/${wip.agentId}) expired after TTL`,
+        });
+        this.db
+          .prepare(
+            `UPDATE wip_claims SET status = 'expired', version = ?, seq = ?, updated_at = ?
+             WHERE id = ? AND version = ?`,
+          )
+          .run(wip.version + 1, seq, now, wip.id, wip.version);
+      }
+      return stale.length;
+    });
   }
 
   claimWip(input: ClaimWipInput): ClaimWipResult {
@@ -298,7 +409,8 @@ export class SqliteStorage implements StoragePort {
 
       const id = `wip_${randomUUID().slice(0, 10)}`;
       const updatedAt = nowIso();
-      const expiresAt = addSecondsIso(input.ttlSeconds ?? 1800);
+      const ttlSeconds = input.ttlSeconds ?? 1800;
+      const expiresAt = addSecondsIso(ttlSeconds);
       const sprintId = input.sprintId ?? 'sprint-1';
 
       const seq = this.appendAudit({
@@ -316,8 +428,8 @@ export class SqliteStorage implements StoragePort {
       this.db
         .prepare(
           `INSERT INTO wip_claims
-           (id, project_id, session_id, member_id, agent_id, sprint_id, story_ref, branch, files_json, intent, status, version, seq, updated_at, expires_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?)`,
+           (id, project_id, session_id, member_id, agent_id, sprint_id, story_ref, branch, files_json, intent, status, version, seq, updated_at, expires_at, ttl_seconds)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -333,12 +445,12 @@ export class SqliteStorage implements StoragePort {
           seq,
           updatedAt,
           expiresAt,
+          ttlSeconds,
         );
 
       // Link story -> files in Graph Brain
       if (input.storyRef) {
         const storyNode = this.upsertGraphNodeInternal({
-          id: `node_story_${input.storyRef}`,
           projectId: input.projectId,
           scope: 'team',
           kind: 'story',
@@ -373,7 +485,8 @@ export class SqliteStorage implements StoragePort {
     });
   }
 
-  releaseWip(projectId: string, claimId: string, actorId: string, sessionId?: string): WipClaim {
+  releaseWip(input: ReleaseWipInput): WipClaim {
+    const { projectId, claimId, actorId, sessionId, force } = input;
     return this.withTransaction(() => {
       const row = this.db
         .prepare('SELECT * FROM wip_claims WHERE project_id = ? AND id = ?')
@@ -381,26 +494,36 @@ export class SqliteStorage implements StoragePort {
       if (!row) {
         throw new NotFoundError('wip', claimId);
       }
+      const current = this.mapWip(row);
+      if (current.status !== 'active') {
+        throw new InvalidStateTransitionError('wip', current.status, 'released');
+      }
+      if (!force && current.sessionId !== sessionId) {
+        throw new ForbiddenError(`WIP ${claimId} is owned by session "${current.sessionId}"`, {
+          ownerSessionId: current.sessionId,
+          ownerMemberId: current.memberId,
+        });
+      }
       const updatedAt = nowIso();
-      const nextVersion = Number(row.version) + 1;
+      const nextVersion = current.version + 1;
       const seq = this.appendAudit({
         projectId,
-        actorType: 'agent',
+        actorType: force ? 'human' : 'agent',
         actorId,
         sessionId,
-        action: 'wip.released',
+        action: force ? 'wip.force_released' : 'wip.released',
         targetKind: 'wip',
         targetId: claimId,
-        payload: { claimId },
-        summary: `${actorId} released WIP ${claimId}`,
+        payload: { claimId, force: Boolean(force) },
+        summary: `${actorId} ${force ? 'force-released' : 'released'} WIP ${claimId}`,
       });
       this.db
         .prepare(
           `UPDATE wip_claims SET status = 'released', version = ?, seq = ?, updated_at = ?
-           WHERE project_id = ? AND id = ?`,
+           WHERE project_id = ? AND id = ? AND version = ?`,
         )
-        .run(nextVersion, seq, updatedAt, projectId, claimId);
-      return this.mapWip({ ...row, status: 'released', version: nextVersion, seq, updated_at: updatedAt });
+        .run(nextVersion, seq, updatedAt, projectId, claimId, current.version);
+      return { ...current, status: 'released', version: nextVersion, seq, updatedAt };
     });
   }
 
@@ -478,7 +601,6 @@ export class SqliteStorage implements StoragePort {
 
       // Update Graph Brain
       const decNode = this.upsertGraphNodeInternal({
-        id: `node_decision_${id}`,
         projectId: input.projectId,
         scope: 'team',
         kind: 'decision',
@@ -488,7 +610,6 @@ export class SqliteStorage implements StoragePort {
       });
       if (input.storyRef) {
         const storyNode = this.upsertGraphNodeInternal({
-          id: `node_story_${input.storyRef}`,
           projectId: input.projectId,
           scope: 'team',
           kind: 'story',
@@ -593,7 +714,6 @@ export class SqliteStorage implements StoragePort {
       this.saveIdempotency(input.projectId, 'contract', input.idempotencyKey, id);
 
       const ctrNode = this.upsertGraphNodeInternal({
-        id: `node_contract_${id}`,
         projectId: input.projectId,
         scope: 'team',
         kind: 'contract',
@@ -603,7 +723,6 @@ export class SqliteStorage implements StoragePort {
       });
       if (input.storyRef) {
         const storyNode = this.upsertGraphNodeInternal({
-          id: `node_story_${input.storyRef}`,
           projectId: input.projectId,
           scope: 'team',
           kind: 'story',
@@ -616,6 +735,10 @@ export class SqliteStorage implements StoragePort {
       for (const f of relatedFiles) {
         const fileNode = this.upsertFileNodeInternal(input.projectId, f);
         this.linkGraphNodesInternal(input.projectId, ctrNode.id, fileNode.id, 'affects');
+      }
+
+      if (status === 'active') {
+        this.supersedeOlderContracts(input.projectId, input.name, id, input.proposedBy);
       }
 
       return {
@@ -704,7 +827,6 @@ export class SqliteStorage implements StoragePort {
       this.saveIdempotency(input.projectId, 'handoff', input.idempotencyKey, id);
 
       const hofNode = this.upsertGraphNodeInternal({
-        id: `node_handoff_${id}`,
         projectId: input.projectId,
         scope: 'team',
         kind: 'handoff',
@@ -807,6 +929,8 @@ export class SqliteStorage implements StoragePort {
         throw new ConcurrencyConflictError('handoff', input.handoffId, input.expectedVersion);
       }
 
+      this.syncGraphStatus(input.projectId, 'handoff', input.handoffId, targetStatus);
+
       return {
         ...current,
         status: targetStatus,
@@ -880,7 +1004,6 @@ export class SqliteStorage implements StoragePort {
       this.saveIdempotency(input.projectId, 'lesson', input.idempotencyKey, id);
 
       const lesNode = this.upsertGraphNodeInternal({
-        id: `node_lesson_${id}`,
         projectId: input.projectId,
         scope,
         kind: 'lesson',
@@ -1007,6 +1130,7 @@ export class SqliteStorage implements StoragePort {
             current.id,
             current.version,
           );
+        this.syncGraphStatus(input.projectId, 'decision', current.id, nextStatus);
         return this.getDecision(input.projectId, current.id)!;
       }
 
@@ -1028,12 +1152,7 @@ export class SqliteStorage implements StoragePort {
         });
         // Supersede older active versions of the same contract name when approved
         if (nextStatus === 'active') {
-          this.db
-            .prepare(
-              `UPDATE contracts SET status = 'superseded', updated_at = ?
-               WHERE project_id = ? AND name = ? AND id != ? AND status = 'active'`,
-            )
-            .run(now, input.projectId, current.name, current.id);
+          this.supersedeOlderContracts(input.projectId, current.name, current.id, input.reviewer);
         }
         this.db
           .prepare(
@@ -1051,6 +1170,7 @@ export class SqliteStorage implements StoragePort {
             current.id,
             current.version,
           );
+        this.syncGraphStatus(input.projectId, 'contract', current.id, nextStatus);
         return this.getContract(input.projectId, current.id)!;
       }
 
@@ -1086,6 +1206,7 @@ export class SqliteStorage implements StoragePort {
           current.id,
           current.version,
         );
+      this.syncGraphStatus(input.projectId, 'handoff', current.id, nextStatus);
       return this.getHandoff(input.projectId, current.id)!;
     });
   }
@@ -1140,12 +1261,12 @@ export class SqliteStorage implements StoragePort {
   }
 
   queryContext(projectId: string, query: string, limit = 10): ContextSearchResult {
-    const like = `%${query.trim()}%`;
+    const like = `%${SqliteStorage.escapeLike(query.trim())}%`;
     const decisions = (
       this.db
         .prepare(
           `SELECT * FROM decisions WHERE project_id = ? AND status IN ('active', 'pending_approval')
-           AND (title LIKE ? OR context LIKE ? OR decision LIKE ? OR tags_json LIKE ?)
+           AND (title LIKE ? ESCAPE '\\' OR context LIKE ? ESCAPE '\\' OR decision LIKE ? ESCAPE '\\' OR tags_json LIKE ? ESCAPE '\\')
            ORDER BY seq DESC LIMIT ?`,
         )
         .all(projectId, like, like, like, like, limit) as SqlRow[]
@@ -1155,7 +1276,7 @@ export class SqliteStorage implements StoragePort {
       this.db
         .prepare(
           `SELECT * FROM contracts WHERE project_id = ? AND status IN ('active', 'pending_approval')
-           AND (name LIKE ? OR schema_text LIKE ?)
+           AND (name LIKE ? ESCAPE '\\' OR schema_text LIKE ? ESCAPE '\\')
            ORDER BY seq DESC LIMIT ?`,
         )
         .all(projectId, like, like, limit) as SqlRow[]
@@ -1165,7 +1286,7 @@ export class SqliteStorage implements StoragePort {
       this.db
         .prepare(
           `SELECT * FROM lessons WHERE project_id = ?
-           AND (symptom LIKE ? OR root_cause LIKE ? OR resolution LIKE ? OR tags_json LIKE ?)
+           AND (symptom LIKE ? ESCAPE '\\' OR root_cause LIKE ? ESCAPE '\\' OR resolution LIKE ? ESCAPE '\\' OR tags_json LIKE ? ESCAPE '\\')
            ORDER BY seq DESC LIMIT ?`,
         )
         .all(projectId, like, like, like, like, limit) as SqlRow[]
@@ -1175,7 +1296,7 @@ export class SqliteStorage implements StoragePort {
       this.db
         .prepare(
           `SELECT * FROM handoffs WHERE project_id = ?
-           AND (title LIKE ? OR summary LIKE ? OR to_role LIKE ?)
+           AND (title LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' OR to_role LIKE ? ESCAPE '\\')
            ORDER BY seq DESC LIMIT ?`,
         )
         .all(projectId, like, like, like, limit) as SqlRow[]
@@ -1209,9 +1330,7 @@ export class SqliteStorage implements StoragePort {
   // ---- Property Graph Brain ----
 
   private upsertFileNodeInternal(projectId: string, filePath: string, scope: GraphScope = 'team'): GraphNode {
-    const id = `node_file_${createHash('sha1').update(filePath).digest('hex').slice(0, 12)}`;
     return this.upsertGraphNodeInternal({
-      id,
       projectId,
       scope,
       kind: 'file',
@@ -1221,7 +1340,7 @@ export class SqliteStorage implements StoragePort {
     });
   }
 
-  private upsertGraphNodeInternal(node: Omit<GraphNode, 'updatedAt'>): GraphNode {
+  private upsertGraphNodeInternal(node: Omit<GraphNode, 'id' | 'updatedAt'>): GraphNode {
     const updatedAt = nowIso();
     this.db
       .prepare(
@@ -1229,11 +1348,11 @@ export class SqliteStorage implements StoragePort {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(project_id, kind, ref_id) DO UPDATE SET
            label = excluded.label,
-           metadata_json = excluded.metadata_json,
+           metadata_json = json_patch(graph_nodes.metadata_json, excluded.metadata_json),
            updated_at = excluded.updated_at`,
       )
       .run(
-        node.id,
+        this.nodeId(node.projectId, node.kind, node.refId),
         node.projectId,
         node.scope,
         node.kind,
@@ -1254,7 +1373,10 @@ export class SqliteStorage implements StoragePort {
     toId: string,
     relation: GraphEdgeRelation,
   ): GraphEdge {
-    const id = `edge_${createHash('sha1').update(`${fromId}:${toId}:${relation}`).digest('hex').slice(0, 12)}`;
+    const digest = createHash('sha1')
+      .update(`${projectId}\u0000${fromId}\u0000${toId}\u0000${relation}`)
+      .digest('hex');
+    const id = `edge_${digest.slice(0, 16)}`;
     const createdAt = nowIso();
     this.db
       .prepare(
@@ -1265,7 +1387,7 @@ export class SqliteStorage implements StoragePort {
     return { id, projectId, fromId, toId, relation, createdAt };
   }
 
-  upsertGraphNode(node: Omit<GraphNode, 'updatedAt'>): GraphNode {
+  upsertGraphNode(node: Omit<GraphNode, 'id' | 'updatedAt'>): GraphNode {
     return this.withTransaction(() => this.upsertGraphNodeInternal(node));
   }
 
@@ -1285,44 +1407,59 @@ export class SqliteStorage implements StoragePort {
     return row ? this.mapGraphNode(row) : undefined;
   }
 
-  getBlastRadius(projectId: string, nodeId: string, maxDepth = 2): BlastRadiusResult {
+  /**
+   * Deterministic node-level BFS (each node visited once), so dense graphs cannot explode
+   * combinatorially. Inactive nodes (rejected / superseded / archived) are skipped and not
+   * traversed through unless `includeInactive` is set. Results are capped by `limit`.
+   */
+  getBlastRadius(
+    projectId: string,
+    nodeId: string,
+    maxDepth = 2,
+    options: BlastRadiusOptions = {},
+  ): BlastRadiusResult {
     const clampedDepth = Math.min(Math.max(1, maxDepth), 3);
-    const rows = this.db
-      .prepare(
-        `WITH RECURSIVE traverse(node_id, depth, via_relation, visited) AS (
-           SELECT ?, 0, 'root', ',' || ? || ','
-           UNION ALL
-           SELECT
-             CASE WHEN e.from_id = t.node_id THEN e.to_id ELSE e.from_id END AS next_id,
-             t.depth + 1,
-             e.relation,
-             t.visited || (CASE WHEN e.from_id = t.node_id THEN e.to_id ELSE e.from_id END) || ','
-           FROM traverse t
-           JOIN graph_edges e
-             ON e.project_id = ? AND (e.from_id = t.node_id OR e.to_id = t.node_id)
-           WHERE t.depth < ?
-             AND instr(t.visited, ',' || (CASE WHEN e.from_id = t.node_id THEN e.to_id ELSE e.from_id END) || ',') = 0
-         )
-         SELECT n.*, MIN(t.depth) AS min_depth, t.via_relation
-         FROM traverse t
-         JOIN graph_nodes n ON n.id = t.node_id AND n.project_id = ?
-         WHERE t.depth > 0
-         GROUP BY n.id
-         ORDER BY min_depth ASC, n.kind ASC`,
-      )
-      .all(nodeId, nodeId, projectId, clampedDepth, projectId) as SqlRow[];
+    const limit = Math.min(Math.max(1, options.limit ?? 100), 500);
+    const includeInactive = options.includeInactive ?? false;
+    const inactive = INACTIVE_GRAPH_STATUSES as readonly string[];
 
-    const impacted: BlastRadiusItem[] = rows.map((r) => ({
-      node: this.mapGraphNode(r),
-      depth: Number(r.min_depth),
-      viaRelation: String(r.via_relation) as GraphEdgeRelation,
-    }));
+    const neighbors = this.db.prepare(
+      `SELECT e.relation AS via_relation, n.*
+       FROM graph_edges e
+       JOIN graph_nodes n
+         ON n.project_id = e.project_id
+        AND n.id = CASE WHEN e.from_id = ? THEN e.to_id ELSE e.from_id END
+       WHERE e.project_id = ? AND (e.from_id = ? OR e.to_id = ?)
+       ORDER BY n.kind ASC, n.id ASC, e.relation ASC`,
+    );
 
-    return {
-      rootNodeId: nodeId,
-      maxDepth: clampedDepth,
-      impacted,
-    };
+    const visited = new Set<string>([nodeId]);
+    const impacted: BlastRadiusItem[] = [];
+    let frontier = [nodeId];
+    let truncated = false;
+
+    traversal: for (let depth = 1; depth <= clampedDepth && frontier.length > 0; depth += 1) {
+      const next: string[] = [];
+      for (const current of frontier) {
+        for (const row of neighbors.all(current, projectId, current, current) as SqlRow[]) {
+          const id = String(row.id);
+          if (visited.has(id)) continue;
+          visited.add(id);
+          const node = this.mapGraphNode(row);
+          const status = typeof node.metadata.status === 'string' ? node.metadata.status : 'active';
+          if (!includeInactive && inactive.includes(status)) continue;
+          if (impacted.length >= limit) {
+            truncated = true;
+            break traversal;
+          }
+          impacted.push({ node, depth, viaRelation: String(row.via_relation) as GraphEdgeRelation });
+          next.push(id);
+        }
+      }
+      frontier = next;
+    }
+
+    return { rootNodeId: nodeId, maxDepth: clampedDepth, impacted, truncated };
   }
 
   close(): void {

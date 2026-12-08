@@ -1,4 +1,5 @@
 import { defineConfig } from 'vitest/config';
+import os from 'node:os';
 import path from 'node:path';
 
 export default defineConfig({
@@ -16,5 +17,9 @@ export default defineConfig({
     environment: 'node',
     include: ['packages/*/test/**/*.test.ts'],
     testTimeout: 15000,
+    // Never let tests read or write the developer's real ~/.synapse credentials.
+    env: {
+      SYNAPSE_HOME: path.join(os.tmpdir(), `synapse-test-home-${process.pid}`),
+    },
   },
 });

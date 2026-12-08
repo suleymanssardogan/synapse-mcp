@@ -175,3 +175,13 @@ CREATE TABLE IF NOT EXISTS graph_edges (
 CREATE INDEX IF NOT EXISTS idx_graph_edges_from ON graph_edges(project_id, from_id);
 CREATE INDEX IF NOT EXISTS idx_graph_edges_to ON graph_edges(project_id, to_id);
 `;
+
+// Store each claim's own TTL so session heartbeats refresh it without overwriting it.
+export const MIGRATION_002_WIP_TTL = `
+ALTER TABLE wip_claims ADD COLUMN ttl_seconds INTEGER NOT NULL DEFAULT 1800;
+`;
+
+export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
+  { version: 1, sql: MIGRATION_001_INIT },
+  { version: 2, sql: MIGRATION_002_WIP_TTL },
+];

@@ -8,7 +8,8 @@ services:
       SYNAPSE_PORT: "4747"
       SYNAPSE_DB_PATH: "/data/hub.db"
       SYNAPSE_PROJECT_ID: "${SYNAPSE_PROJECT_ID:-my-team-project}"
-      SYNAPSE_TOKEN: "${SYNAPSE_TOKEN:-change-this-team-token}"
+      SYNAPSE_AGENT_TOKEN: "${SYNAPSE_AGENT_TOKEN:?Set SYNAPSE_AGENT_TOKEN (min 16 chars)}"
+      SYNAPSE_ADMIN_TOKEN: "${SYNAPSE_ADMIN_TOKEN:?Set SYNAPSE_ADMIN_TOKEN (min 16 chars, distinct)}"
       SYNAPSE_PRIVACY_MODE: "${SYNAPSE_PRIVACY_MODE:-metadata-only}"
       SYNAPSE_WORKFLOW_PROFILE: "${SYNAPSE_WORKFLOW_PROFILE:-balanced}"
     volumes:

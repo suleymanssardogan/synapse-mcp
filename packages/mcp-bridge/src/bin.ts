@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { SynapseConfigSchema } from '@synapse-mcp/core';
+import { SynapseConfigSchema, SynapseCredentialsSchema } from '@synapse-mcp/core';
 import { BridgeService } from './bridge-service.js';
 import { createSynapseMcpServer } from './mcp-server.js';
 
@@ -17,27 +17,56 @@ function loadConfig(repoRoot: string) {
     schemaVersion: 1,
     projectId: process.env.SYNAPSE_PROJECT_ID ?? path.basename(repoRoot),
     hubUrl: process.env.SYNAPSE_HUB_URL ?? 'http://127.0.0.1:4747',
-    token: process.env.SYNAPSE_TOKEN ?? 'synapse-dev-token-change-me',
     privacyMode: process.env.SYNAPSE_PRIVACY_MODE ?? 'metadata-only',
     workflowProfile: process.env.SYNAPSE_WORKFLOW_PROFILE ?? 'balanced',
   });
 }
 
+function loadAgentToken(projectId: string): string {
+  const fromEnv = process.env.SYNAPSE_AGENT_TOKEN ?? process.env.SYNAPSE_TOKEN;
+  if (fromEnv) return fromEnv;
+
+  const home = process.env.SYNAPSE_HOME ?? path.join(os.homedir(), '.synapse');
+  const safeId = projectId.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const credFile = path.join(home, 'credentials', `${safeId}.json`);
+  if (fs.existsSync(credFile)) {
+    const creds = SynapseCredentialsSchema.parse(JSON.parse(fs.readFileSync(credFile, 'utf8')));
+    return creds.agentToken;
+  }
+  throw new Error(
+    `No agent token found for project "${projectId}". Set SYNAPSE_AGENT_TOKEN or run "synapse init".`,
+  );
+}
+
 async function main() {
   const repoRoot = process.env.SYNAPSE_REPO_ROOT ?? process.cwd();
   const cfg = loadConfig(repoRoot);
+  const token = loadAgentToken(cfg.projectId);
 
   const bridge = new BridgeService({
     repoRoot,
     projectId: cfg.projectId,
     hubUrl: process.env.SYNAPSE_HUB_URL ?? cfg.hubUrl,
-    token: process.env.SYNAPSE_TOKEN ?? cfg.token,
+    token,
     memberId: process.env.SYNAPSE_MEMBER_ID ?? os.userInfo().username,
     agentId: process.env.SYNAPSE_AGENT_ID ?? `agent-${os.userInfo().username}`,
     role: process.env.SYNAPSE_AGENT_ROLE ?? 'developer',
     privacyMode: cfg.privacyMode,
     defaultSprintId: cfg.defaultSprintId,
   });
+
+  const cleanup = () => {
+    bridge.close();
+  };
+  process.on('SIGINT', () => {
+    cleanup();
+    process.exit(0);
+  });
+  process.on('SIGTERM', () => {
+    cleanup();
+    process.exit(0);
+  });
+  process.on('exit', cleanup);
 
   const server = createSynapseMcpServer(bridge);
   const transport = new StdioServerTransport();

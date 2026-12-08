@@ -13,6 +13,16 @@ const SECRET_PATTERNS: ReadonlyArray<{ name: string; regex: RegExp }> = [
   },
 ];
 
+const FENCED_CODE_REGEX = /```[\s\S]*?(?:```|$)/g;
+
+/**
+ * Best-effort privacy filter applied before data leaves a developer's machine.
+ *
+ * - Secrets are always redacted (both modes).
+ * - `metadata-only` drops the dedicated `snippet` field and strips fenced code blocks
+ *   from free-text fields. It cannot detect unfenced code pasted into prose, so it is a
+ *   guard rail, not a guarantee.
+ */
 export class PrivacyGuard {
   constructor(private readonly mode: PrivacyMode) {}
 
@@ -46,7 +56,17 @@ export class PrivacyGuard {
     return this.redactSecrets(snippet);
   }
 
+  /** Free-text prose fields (summary, context, resolution, intent...). */
   sanitizeText(text: string): string {
+    const redacted = this.redactSecrets(text);
+    if (this.mode === 'metadata-only') {
+      return redacted.replace(FENCED_CODE_REGEX, '[CODE_BLOCK_REMOVED: metadata-only]');
+    }
+    return redacted;
+  }
+
+  /** Structured metadata that is legitimately code-like (e.g. contract schemas): secrets only. */
+  sanitizeStructured(text: string): string {
     return this.redactSecrets(text);
   }
 }

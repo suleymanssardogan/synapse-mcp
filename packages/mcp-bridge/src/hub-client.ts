@@ -1,5 +1,16 @@
 import { SynapseError } from '@synapse-mcp/core';
 
+export class HubNetworkError extends Error {
+  constructor(message: string, public override readonly cause?: unknown) {
+    super(message);
+    this.name = 'HubNetworkError';
+  }
+}
+
+export function isHubNetworkError(err: unknown): err is HubNetworkError {
+  return err instanceof HubNetworkError;
+}
+
 export class HubClient {
   constructor(
     private readonly baseUrl: string,
@@ -13,28 +24,47 @@ export class HubClient {
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
 
     try {
-      const res = await fetch(url, {
-        method,
-        headers: {
-          Authorization: `Bearer ${this.token}`,
-          ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-        },
-        body: body !== undefined ? JSON.stringify(body) : undefined,
-        signal: controller.signal,
-      });
+      let res: Response;
+      try {
+        res = await fetch(url, {
+          method,
+          headers: {
+            Authorization: `Bearer ${this.token}`,
+            ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+          },
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+          signal: controller.signal,
+        });
+      } catch (err) {
+        throw new HubNetworkError(
+          `Hub unreachable at ${this.baseUrl}: ${err instanceof Error ? err.message : String(err)}`,
+          err,
+        );
+      }
 
       const text = await res.text();
-      const parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+      let parsed: Record<string, unknown> | undefined;
+      if (text) {
+        try {
+          parsed = JSON.parse(text) as Record<string, unknown>;
+        } catch {
+          parsed = undefined;
+        }
+      }
 
       if (!res.ok) {
         throw new SynapseError(
-          String(parsed.error ?? 'HUB_ERROR'),
-          String(parsed.message ?? `Hub request failed with HTTP ${res.status}`),
+          String(parsed?.error ?? `HTTP_${res.status}`),
+          String(parsed?.message ?? (text.slice(0, 200) || `Hub request failed with HTTP ${res.status}`)),
           res.status,
-          parsed.details as Record<string, unknown> | undefined,
+          parsed?.details as Record<string, unknown> | undefined,
         );
       }
-      return parsed as T;
+
+      if (text && parsed === undefined) {
+        throw new SynapseError('INVALID_RESPONSE', `Hub returned non-JSON response (HTTP ${res.status})`, 502);
+      }
+      return (parsed ?? {}) as T;
     } finally {
       clearTimeout(timer);
     }

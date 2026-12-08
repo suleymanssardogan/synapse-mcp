@@ -9,6 +9,7 @@ export interface OutboxEntry {
   method: 'POST' | 'PATCH' | 'DELETE';
   body: unknown;
   createdAt: string;
+  error?: string;
 }
 
 export interface LocalSessionState {
@@ -18,17 +19,94 @@ export interface LocalSessionState {
   lastBranch?: string;
   cachedPulse?: PulseData;
   outbox: OutboxEntry[];
+  deadLetter: OutboxEntry[];
   updatedAt: string;
+}
+
+// Tracks lockfiles acquired by this Node process so concurrent in-process instances
+// also receive distinct session slots.
+const inProcessLocks = new Set<string>();
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export class SessionStore {
   private readonly filePath: string;
+  private readonly lockPath: string;
+  private lockReleased = false;
 
   constructor(repoRoot: string, sessionKey = 'default') {
     const dir = path.join(repoRoot, '.synapse');
     fs.mkdirSync(dir, { recursive: true });
     const safeKey = sessionKey.replace(/[^a-zA-Z0-9_-]/g, '_');
-    this.filePath = path.join(dir, `state-${safeKey}.json`);
+
+    const { stateFile, lockFile } = SessionStore.acquireSlot(dir, safeKey);
+    this.filePath = stateFile;
+    this.lockPath = lockFile;
+  }
+
+  private static acquireSlot(dir: string, safeKey: string): { stateFile: string; lockFile: string } {
+    for (let slot = 0; slot < 64; slot += 1) {
+      const suffix = slot === 0 ? '' : `-${slot + 1}`;
+      const lockFile = path.join(dir, `state-${safeKey}${suffix}.lock`);
+      const stateFile = path.join(dir, `state-${safeKey}${suffix}.json`);
+
+      if (inProcessLocks.has(lockFile)) {
+        continue;
+      }
+
+      if (fs.existsSync(lockFile)) {
+        try {
+          const content = fs.readFileSync(lockFile, 'utf8').trim();
+          const ownerPid = Number.parseInt(content, 10);
+          if (ownerPid !== process.pid && isProcessAlive(ownerPid)) {
+            continue;
+          }
+          // Stale lock from a dead process: reclaim it
+          fs.unlinkSync(lockFile);
+        } catch {
+          continue;
+        }
+      }
+
+      try {
+        const fd = fs.openSync(lockFile, 'wx');
+        fs.writeFileSync(fd, `${process.pid}\n`, 'utf8');
+        fs.closeSync(fd);
+        inProcessLocks.add(lockFile);
+        return { stateFile, lockFile };
+      } catch {
+        continue;
+      }
+    }
+
+    // Fallback if all 64 slots are busy
+    const fallbackId = randomUUID().slice(0, 8);
+    const lockFile = path.join(dir, `state-${safeKey}-${fallbackId}.lock`);
+    const stateFile = path.join(dir, `state-${safeKey}-${fallbackId}.json`);
+    fs.writeFileSync(lockFile, `${process.pid}\n`, 'utf8');
+    inProcessLocks.add(lockFile);
+    return { stateFile, lockFile };
+  }
+
+  release(): void {
+    if (this.lockReleased) return;
+    this.lockReleased = true;
+    inProcessLocks.delete(this.lockPath);
+    try {
+      if (fs.existsSync(this.lockPath)) {
+        fs.unlinkSync(this.lockPath);
+      }
+    } catch {
+      // ignore cleanup errors
+    }
   }
 
   load(): LocalSessionState {
@@ -38,6 +116,7 @@ export class SessionStore {
         lastSeenSeq: 0,
         activeClaimIds: [],
         outbox: [],
+        deadLetter: [],
         updatedAt: new Date().toISOString(),
       };
       this.save(initial);
@@ -53,6 +132,7 @@ export class SessionStore {
         lastBranch: parsed.lastBranch,
         cachedPulse: parsed.cachedPulse,
         outbox: parsed.outbox ?? [],
+        deadLetter: parsed.deadLetter ?? [],
         updatedAt: parsed.updatedAt ?? new Date().toISOString(),
       };
     } catch {
@@ -61,6 +141,7 @@ export class SessionStore {
         lastSeenSeq: 0,
         activeClaimIds: [],
         outbox: [],
+        deadLetter: [],
         updatedAt: new Date().toISOString(),
       };
       this.save(fallback);
@@ -70,7 +151,7 @@ export class SessionStore {
 
   save(state: LocalSessionState): void {
     const next: LocalSessionState = { ...state, updatedAt: new Date().toISOString() };
-    const tmp = `${this.filePath}.tmp`;
+    const tmp = `${this.filePath}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
     fs.renameSync(tmp, this.filePath);
   }

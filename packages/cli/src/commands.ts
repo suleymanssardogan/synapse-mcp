@@ -8,11 +8,37 @@ import {
   PulseData,
   SynapseConfig,
   SynapseConfigSchema,
+  SynapseCredentials,
+  SynapseCredentialsSchema,
   WorkflowProfile,
 } from '@synapse-mcp/core';
 import { SqliteStorage } from '@synapse-mcp/storage-sqlite';
 import { createHubServer } from '@synapse-mcp/server';
 import { IdeAdapter, generateMcpConfigSnippet, writeIdeAdapters } from './adapters.js';
+
+export function synapseHomeDir(): string {
+  return process.env.SYNAPSE_HOME ?? path.join(os.homedir(), '.synapse');
+}
+
+export function credentialsPath(projectId: string): string {
+  const safeId = projectId.replace(/[^a-zA-Z0-9._-]/g, '_');
+  return path.join(synapseHomeDir(), 'credentials', `${safeId}.json`);
+}
+
+export function loadCredentials(projectId: string): SynapseCredentials | undefined {
+  const credFile = credentialsPath(projectId);
+  if (!fs.existsSync(credFile)) return undefined;
+  return SynapseCredentialsSchema.parse(JSON.parse(fs.readFileSync(credFile, 'utf8')));
+}
+
+export function saveCredentials(projectId: string, creds: SynapseCredentials): string {
+  const parsed = SynapseCredentialsSchema.parse(creds);
+  const credFile = credentialsPath(projectId);
+  fs.mkdirSync(path.dirname(credFile), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(credFile, `${JSON.stringify(parsed, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  fs.chmodSync(credFile, 0o600);
+  return credFile;
+}
 
 export function loadSynapseConfig(cwd: string): SynapseConfig {
   const cfgPath = path.join(cwd, '.synapse.json');
@@ -22,8 +48,40 @@ export function loadSynapseConfig(cwd: string): SynapseConfig {
   return SynapseConfigSchema.parse(JSON.parse(fs.readFileSync(cfgPath, 'utf8')));
 }
 
+function ensureGitignoreEntry(cwd: string, entry: string): void {
+  const gitignorePath = path.join(cwd, '.gitignore');
+  const existing = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, 'utf8') : '';
+  const lines = existing.split(/\r?\n/);
+  if (lines.some((line) => line.trim() === entry)) {
+    return;
+  }
+  const prefix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
+  fs.writeFileSync(gitignorePath, `${existing}${prefix}${entry}\n`, 'utf8');
+}
+
+function resolveToken(projectId: string, requiredRole: 'agent' | 'admin'): string {
+  const creds = loadCredentials(projectId);
+  if (requiredRole === 'admin') {
+    const token = process.env.SYNAPSE_ADMIN_TOKEN ?? creds?.adminToken;
+    if (!token) {
+      throw new Error(
+        `Human admin token required for project "${projectId}". Set SYNAPSE_ADMIN_TOKEN or initialize as project admin.`,
+      );
+    }
+    return token;
+  }
+  const token = process.env.SYNAPSE_AGENT_TOKEN ?? creds?.agentToken ?? process.env.SYNAPSE_ADMIN_TOKEN ?? creds?.adminToken;
+  if (!token) {
+    throw new Error(
+      `No credentials found for project "${projectId}". Run "synapse init" or set SYNAPSE_AGENT_TOKEN.`,
+    );
+  }
+  return token;
+}
+
 async function hubFetch<T>(
   cfg: SynapseConfig,
+  token: string,
   method: 'GET' | 'POST',
   endpoint: string,
   body?: unknown,
@@ -31,15 +89,22 @@ async function hubFetch<T>(
   const res = await fetch(`${cfg.hubUrl.replace(/\/+$/, '')}${endpoint}`, {
     method,
     headers: {
-      Authorization: `Bearer ${cfg.token}`,
+      Authorization: `Bearer ${token}`,
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   const text = await res.text();
-  const data = text ? JSON.parse(text) : {};
+  let data: Record<string, unknown> = {};
+  if (text) {
+    try {
+      data = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      data = { message: text };
+    }
+  }
   if (!res.ok) {
-    throw new Error(`Hub HTTP ${res.status}: ${data.message ?? text}`);
+    throw new Error(`Hub HTTP ${res.status}: ${String(data.message ?? text)}`);
   }
   return data as T;
 }
@@ -48,7 +113,10 @@ export interface InitOptions {
   cwd: string;
   projectId?: string;
   hubUrl?: string;
-  token?: string;
+  /** Provide an existing shared agent token when joining a team project (omits adminToken). */
+  agentToken?: string;
+  /** Provide an explicit admin token (optional; auto-generated when creating a new project). */
+  adminToken?: string;
   privacyMode?: PrivacyMode;
   workflowProfile?: WorkflowProfile;
   adapters?: IdeAdapter[];
@@ -56,6 +124,7 @@ export interface InitOptions {
 
 export function runInit(opts: InitOptions): {
   configPath: string;
+  credentialsFile: string;
   writtenAdapters: string[];
   mcpConfig: Record<string, unknown>;
 } {
@@ -64,15 +133,29 @@ export function runInit(opts: InitOptions): {
     schemaVersion: 1,
     projectId,
     hubUrl: opts.hubUrl ?? 'http://127.0.0.1:4747',
-    token: opts.token ?? `syn_${randomBytes(16).toString('hex')}`,
     privacyMode: opts.privacyMode ?? 'metadata-only',
     workflowProfile: opts.workflowProfile ?? 'balanced',
     defaultSprintId: 'sprint-1',
     defaultWipTtlSeconds: 1800,
   });
 
+  // Committable config contains NO secrets
   const configPath = path.join(opts.cwd, '.synapse.json');
   fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
+
+  // Keep local session/state/db files out of git automatically
+  ensureGitignoreEntry(opts.cwd, '.synapse/');
+
+  // Store tokens outside the repo with 0600 permissions
+  const existingCreds = loadCredentials(projectId);
+  const joiningWithAgentOnly = Boolean(opts.agentToken && !opts.adminToken);
+  const creds: SynapseCredentials = {
+    agentToken: opts.agentToken ?? existingCreds?.agentToken ?? `syn_ag_${randomBytes(16).toString('hex')}`,
+    adminToken: joiningWithAgentOnly
+      ? undefined
+      : (opts.adminToken ?? existingCreds?.adminToken ?? `syn_ad_${randomBytes(16).toString('hex')}`),
+  };
+  const credentialsFile = saveCredentials(projectId, creds);
 
   const adapters = opts.adapters ?? ['agents-md', 'cursor', 'claude', 'copilot'];
   const writtenAdapters = writeIdeAdapters(opts.cwd, adapters, {
@@ -82,18 +165,22 @@ export function runInit(opts: InitOptions): {
   });
 
   const mcpConfig = generateMcpConfigSnippet(opts.cwd);
-  return { configPath, writtenAdapters, mcpConfig };
+  return { configPath, credentialsFile, writtenAdapters, mcpConfig };
 }
 
 export async function runHubStart(opts: { cwd: string; host?: string; port?: number; dbPath?: string }) {
   const cfg = loadSynapseConfig(opts.cwd);
+  const agentToken = resolveToken(cfg.projectId, 'agent');
+  const adminToken = resolveToken(cfg.projectId, 'admin');
+
   const synDir = path.join(opts.cwd, '.synapse');
   fs.mkdirSync(synDir, { recursive: true });
   const dbPath = opts.dbPath ?? path.join(synDir, 'hub.db');
   const storage = new SqliteStorage(dbPath);
   const app = createHubServer({
     storage,
-    token: cfg.token,
+    agentToken,
+    adminToken,
     projectId: cfg.projectId,
     privacyMode: cfg.privacyMode,
     workflowProfile: cfg.workflowProfile,
@@ -109,7 +196,8 @@ export async function runHubStart(opts: { cwd: string; host?: string; port?: num
 
 export async function runStatus(cwd: string): Promise<PulseData> {
   const cfg = loadSynapseConfig(cwd);
-  return hubFetch<PulseData>(cfg, 'GET', '/api/v1/pulse?sinceSeq=0');
+  const token = resolveToken(cfg.projectId, 'agent');
+  return hubFetch<PulseData>(cfg, token, 'GET', '/api/v1/pulse?sinceSeq=0');
 }
 
 export async function runApproval(opts: {
@@ -121,7 +209,8 @@ export async function runApproval(opts: {
   reason?: string;
 }): Promise<unknown> {
   const cfg = loadSynapseConfig(opts.cwd);
-  return hubFetch(cfg, 'POST', `/api/v1/approvals/${opts.targetId}/decide`, {
+  const adminToken = resolveToken(cfg.projectId, 'admin');
+  return hubFetch(cfg, adminToken, 'POST', `/api/v1/approvals/${opts.targetId}/decide`, {
     targetKind: opts.targetKind,
     decision: opts.decision,
     reviewer: opts.reviewer ?? os.userInfo().username,
@@ -131,7 +220,8 @@ export async function runApproval(opts: {
 
 export async function runAudit(cwd: string, limit = 25): Promise<AuditEvent[]> {
   const cfg = loadSynapseConfig(cwd);
-  return hubFetch<AuditEvent[]>(cfg, 'GET', `/api/v1/audit?limit=${limit}`);
+  const token = resolveToken(cfg.projectId, 'agent');
+  return hubFetch<AuditEvent[]>(cfg, token, 'GET', `/api/v1/audit?limit=${limit}`);
 }
 
 export async function runDoctor(cwd: string): Promise<{ ok: boolean; checks: Array<{ name: string; pass: boolean; detail: string }> }> {
@@ -143,6 +233,17 @@ export async function runDoctor(cwd: string): Promise<{ ok: boolean; checks: Arr
     checks.push({ name: 'config', pass: true, detail: `.synapse.json valid (project=${cfg.projectId}, profile=${cfg.workflowProfile})` });
   } catch (err) {
     checks.push({ name: 'config', pass: false, detail: err instanceof Error ? err.message : String(err) });
+  }
+
+  if (cfg) {
+    const creds = loadCredentials(cfg.projectId);
+    checks.push({
+      name: 'credentials',
+      pass: Boolean(creds?.agentToken || process.env.SYNAPSE_AGENT_TOKEN),
+      detail: creds
+        ? `Credentials loaded from ${credentialsPath(cfg.projectId)} (admin=${Boolean(creds.adminToken)})`
+        : 'No local credentials file found (run synapse init)',
+    });
   }
 
   const hasAgentsMd = fs.existsSync(path.join(cwd, 'AGENTS.md'));
