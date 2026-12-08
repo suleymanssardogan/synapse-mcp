@@ -291,6 +291,9 @@ export class SqliteStorage implements StoragePort {
       if (!row) {
         throw new NotFoundError('session', sessionId);
       }
+      // Expiry is terminal for a claim: reconnecting must acquire a new lease,
+      // rather than revive one whose TTL elapsed while the session was offline.
+      this.expireStaleWips(projectId);
       const updatedAt = nowIso();
       const expiresAt = addSecondsIso(ttlSeconds);
       const nextSeq = lastSeenSeq !== undefined ? Math.max(Number(row.last_seen_seq), lastSeenSeq) : Number(row.last_seen_seq);
@@ -305,9 +308,10 @@ export class SqliteStorage implements StoragePort {
       // Refresh active WIP leases owned by this session, each with its OWN ttl.
       const ownedWips = this.db
         .prepare(
-          `SELECT id, ttl_seconds FROM wip_claims WHERE project_id = ? AND session_id = ? AND status = 'active'`,
+          `SELECT id, ttl_seconds FROM wip_claims
+           WHERE project_id = ? AND session_id = ? AND status = 'active' AND expires_at > ?`,
         )
-        .all(projectId, sessionId) as SqlRow[];
+        .all(projectId, sessionId, updatedAt) as SqlRow[];
       const refresh = this.db.prepare(
         `UPDATE wip_claims SET expires_at = ?, updated_at = ? WHERE project_id = ? AND id = ?`,
       );
