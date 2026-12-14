@@ -5,3 +5,6 @@ export * from './security/redactor.js';
 export * from './security/sanitizer.js';
 export * from './utils/path-normalizer.js';
 export * from './ports/storage.port.js';
+export * from './ports/decision-engine.port.js';
+export * from './decision/rule-based-engine.js';
+export * from './decision/http-decision-engine.js';

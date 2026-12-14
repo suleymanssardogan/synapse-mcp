@@ -5,6 +5,8 @@ import { z } from 'zod';
 import {
   ActorRole,
   AgentHandoff,
+  CascadeDecisionEngine,
+  DecisionEnginePort,
   GraphNodeKindSchema,
   HandoffStatusSchema,
   MIN_TOKEN_LENGTH,
@@ -25,6 +27,8 @@ export interface HubServerOptions {
   projectId: string;
   privacyMode?: PrivacyMode;
   workflowProfile?: WorkflowProfile;
+  /** Optional 4-layer decision engine (defaults to deterministic RuleBasedDecisionEngine). */
+  decisionEngine?: DecisionEnginePort;
   logger?: boolean;
 }
 
@@ -261,6 +265,7 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
   const workflowProfile: WorkflowProfile = WorkflowProfileSchema.parse(
     options.workflowProfile ?? 'balanced',
   );
+  const decisionEngine: DecisionEnginePort = options.decisionEngine ?? new CascadeDecisionEngine();
   const events = new EventEmitter();
   events.setMaxListeners(100);
 
@@ -546,17 +551,49 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
       return record;
     });
 
-    // ---- Contracts ----
+    // ---- Contracts (with 4-layer Decision Cascade risk gating) ----
     api.post('/contracts', async (req) => {
       const body = ProposeContractBody.parse(req.body);
+      const sanitizedSchema = privacy.sanitizeStructured(body.schema);
+      const existingActive = storage
+        .getPulse(projectId)
+        .activeContracts.find((c) => c.name === body.name);
+
+      const riskEval = await decisionEngine.decide({
+        actionKind: 'contract_risk',
+        question: `Is contract "${body.name}@${body.contractVersion}" breaking or high-risk?`,
+        context: {
+          breaking: Boolean(body.breaking),
+          schema: sanitizedSchema,
+          previousSchema: existingActive?.schema,
+        },
+        choices: ['low_risk', 'medium_risk', 'high_risk'],
+      });
+
+      // Even if an agent sets breaking=false, escalate to breaking/HITL if the decision cascade flags risk
+      const effectiveBreaking = Boolean(body.breaking) || riskEval.escalateToHuman;
+
       const record = storage.proposeContract({
         ...body,
+        breaking: effectiveBreaking,
         projectId,
-        schema: privacy.sanitizeStructured(body.schema),
+        schema: sanitizedSchema,
         workflowProfile,
       });
-      events.emit('event', { type: 'contract.proposed', data: record });
+      events.emit('event', { type: 'contract.proposed', data: { ...record, riskEval } });
       return record;
+    });
+
+    // ---- 4-Layer Decision Cascade Endpoint ----
+    api.post('/decide', async (req) => {
+      const DecideBody = z.object({
+        actionKind: z.enum(['contract_risk', 'context_relevance', 'prompt_safety', 'dod_check']),
+        question: z.string().min(1).max(500),
+        context: z.record(z.unknown()).default({}),
+        choices: z.array(z.string().min(1)).min(1).max(16),
+      });
+      const body = DecideBody.parse(req.body);
+      return decisionEngine.decide(body);
     });
 
     // ---- Handoffs ----

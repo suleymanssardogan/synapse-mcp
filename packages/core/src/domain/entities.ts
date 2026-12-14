@@ -57,6 +57,14 @@ export const GraphEdgeRelationSchema = z.enum([
 ]);
 export type GraphEdgeRelation = z.infer<typeof GraphEdgeRelationSchema>;
 
+export const DecisionEngineConfigSchema = z.object({
+  mode: z.enum(['rules', 'http']).default('rules'),
+  /** Optional URL of an open-source System-1 decision server (Laya, Clef, ModernBERT, vLLM router, Jev). */
+  endpoint: z.string().url().optional(),
+  confidenceThreshold: z.number().min(0.5).max(0.99).default(0.85),
+});
+export type DecisionEngineConfig = z.infer<typeof DecisionEngineConfigSchema>;
+
 // Committable project config. Contains NO secrets; tokens live in credentials outside the repo.
 export const SynapseConfigSchema = z.object({
   schemaVersion: z.literal(1).default(1),
@@ -66,6 +74,7 @@ export const SynapseConfigSchema = z.object({
   workflowProfile: WorkflowProfileSchema.default('balanced'),
   defaultSprintId: z.string().min(1).max(64).default('sprint-1'),
   defaultWipTtlSeconds: z.number().int().min(60).max(86400).default(1800),
+  decisionEngine: DecisionEngineConfigSchema.optional(),
 });
 export type SynapseConfig = z.infer<typeof SynapseConfigSchema>;
 

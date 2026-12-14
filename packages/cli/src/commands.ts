@@ -4,6 +4,8 @@ import os from 'node:os';
 import { randomBytes } from 'node:crypto';
 import {
   AuditEvent,
+  CascadeDecisionEngine,
+  HttpDecisionEngine,
   PrivacyMode,
   PulseData,
   SynapseConfig,
@@ -177,6 +179,20 @@ export async function runHubStart(opts: { cwd: string; host?: string; port?: num
   fs.mkdirSync(synDir, { recursive: true });
   const dbPath = opts.dbPath ?? path.join(synDir, 'hub.db');
   const storage = new SqliteStorage(dbPath);
+  const decisionEngine =
+    cfg.decisionEngine?.mode === 'http' && cfg.decisionEngine.endpoint
+      ? new CascadeDecisionEngine({
+          model: new HttpDecisionEngine({
+            endpoint: cfg.decisionEngine.endpoint,
+            apiKey: process.env.SYNAPSE_DECISION_API_KEY,
+            confidenceThreshold: cfg.decisionEngine.confidenceThreshold,
+          }),
+          confidenceThreshold: cfg.decisionEngine.confidenceThreshold,
+        })
+      : new CascadeDecisionEngine({
+          confidenceThreshold: cfg.decisionEngine?.confidenceThreshold ?? 0.85,
+        });
+
   const app = createHubServer({
     storage,
     agentToken,
@@ -184,6 +200,7 @@ export async function runHubStart(opts: { cwd: string; host?: string; port?: num
     projectId: cfg.projectId,
     privacyMode: cfg.privacyMode,
     workflowProfile: cfg.workflowProfile,
+    decisionEngine,
     logger: true,
   });
 
