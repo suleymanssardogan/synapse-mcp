@@ -39,9 +39,18 @@ export interface ClaimWipInput {
   storyRef?: string;
   branch: string;
   files: string[];
+  symbols?: Record<string, string[]>;
   intent: string;
   ttlSeconds?: number;
   workflowProfile?: WorkflowProfile;
+}
+
+export interface UpdateWipInput {
+  projectId: string;
+  claimId: string;
+  sessionId: string;
+  files: string[];
+  symbols?: Record<string, string[]>;
 }
 
 export interface ClaimWipResult {
@@ -218,6 +227,8 @@ export interface StoragePort extends GraphPort, TeamPort, InsightPort {
   listActiveSessions(projectId: string): AgentSession[];
 
   claimWip(input: ClaimWipInput): ClaimWipResult;
+  /** Replaces what an active claim covers and renews its lease, without ever releasing it. */
+  updateWip(input: UpdateWipInput): ClaimWipResult;
   releaseWip(input: ReleaseWipInput): WipClaim;
   listActiveWips(projectId: string, sprintId?: string): WipClaim[];
   expireStaleWips(projectId?: string): number;

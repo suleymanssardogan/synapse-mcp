@@ -1,7 +1,17 @@
-import { PulseData, StoragePort, TeamMember, TeamStats, WorkflowProfile } from '@synapse-mcp/core';
+import {
+  PulseData,
+  StoragePort,
+  TeamMember,
+  TeamStats,
+  WipClaim,
+  WorkflowProfile,
+  overlapsBetween,
+} from '@synapse-mcp/core';
 
 export interface FileConflict {
   file: string;
+  /** The shared functions. Empty when someone claims the whole file. */
+  symbols: string[];
   claimIds: string[];
   members: string[];
 }
@@ -23,18 +33,25 @@ export function buildOverview(
 ): Overview {
   const pulse = storage.getPulse(projectId);
 
-  // A conflict is one file held by two or more different people or agents.
-  const byFile = new Map<string, typeof pulse.activeWips>();
-  for (const wip of pulse.activeWips) {
-    for (const file of wip.files) byFile.set(file, [...(byFile.get(file) ?? []), wip]);
-  }
-  const conflicts = [...byFile]
-    .filter(([, wips]) => new Set(wips.map((w) => `${w.memberId}/${w.agentId}`)).size > 1)
-    .map(([file, wips]) => ({
-      file,
-      claimIds: wips.map((w) => w.id),
-      members: [...new Set(wips.map((w) => w.memberId))],
-    }));
+  // A conflict is one file where two different people or agents touch the same function.
+  const byFile = new Map<string, { claims: Map<string, WipClaim>; symbols: Set<string> }>();
+  pulse.activeWips.forEach((a, i) => {
+    for (const b of pulse.activeWips.slice(i + 1)) {
+      if (a.memberId === b.memberId && a.agentId === b.agentId) continue;
+      for (const o of overlapsBetween(a, b).filter((o) => o.level === 'same')) {
+        const entry = byFile.get(o.file) ?? { claims: new Map(), symbols: new Set() };
+        entry.claims.set(a.id, a).set(b.id, b);
+        o.symbols.forEach((s) => entry.symbols.add(s));
+        byFile.set(o.file, entry);
+      }
+    }
+  });
+  const conflicts = [...byFile].map(([file, { claims, symbols }]) => ({
+    file,
+    symbols: [...symbols],
+    claimIds: [...claims.keys()],
+    members: [...new Set([...claims.values()].map((w) => w.memberId))],
+  }));
 
   return {
     ...pulse,

@@ -39,11 +39,14 @@ import {
   TeamMember,
   TeamStats,
   UpdateHandoffInput,
+  UpdateWipInput,
   VerificationGateError,
+  overlapsBetween,
   WipClaim,
   assertGovernanceTransition,
   assertHandoffTransition,
   getWorkflowPolicy,
+  normalizeRepoPath,
   normalizeRepoPaths,
   resolveInitialGovernanceStatus,
 } from '@synapse-mcp/core';
@@ -62,6 +65,18 @@ function hashPayload(payload: unknown): string {
 }
 
 type SqlRow = Record<string, unknown>;
+
+/** Keeps only entries for claimed files, under the same normalized paths. */
+function normalizeSymbols(
+  symbols: Record<string, string[]> | undefined,
+  files: readonly string[],
+): Record<string, string[]> | undefined {
+  const known = new Set(files);
+  const entries = Object.entries(symbols ?? {})
+    .map(([file, names]) => [normalizeRepoPath(file), [...new Set(names)].sort()] as const)
+    .filter(([file, names]) => known.has(file) && names.length > 0);
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
 
 export class SqliteStorage implements StoragePort {
   private readonly db: DatabaseSync;
@@ -473,28 +488,8 @@ export class SqliteStorage implements StoragePort {
 
     return this.withTransaction(() => {
       this.expireStaleWips(input.projectId);
-      const activeWips = this.listActiveWips(input.projectId);
-
-      const conflicts: ConflictInfo[] = [];
-      const fileSet = new Set(normalizedFiles);
-      for (const other of activeWips) {
-        // Conflicts occur across DIFFERENT sessions (even for the same human member running 2 agents)
-        if (other.sessionId === input.sessionId) continue;
-        for (const f of other.files) {
-          if (fileSet.has(f)) {
-            conflicts.push({
-              file: f,
-              conflictingClaimId: other.id,
-              memberId: other.memberId,
-              agentId: other.agentId,
-              sessionId: other.sessionId,
-              branch: other.branch,
-              intent: other.intent,
-              storyRef: other.storyRef,
-            });
-          }
-        }
-      }
+      const symbols = normalizeSymbols(input.symbols, normalizedFiles);
+      const conflicts = this.findConflicts(input.projectId, input.sessionId, { files: normalizedFiles, symbols });
 
       const id = `wip_${randomUUID().slice(0, 10)}`;
       const updatedAt = nowIso();
@@ -517,8 +512,8 @@ export class SqliteStorage implements StoragePort {
       this.db
         .prepare(
           `INSERT INTO wip_claims
-           (id, project_id, session_id, member_id, agent_id, sprint_id, story_ref, branch, files_json, intent, status, version, seq, updated_at, expires_at, ttl_seconds)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?)`,
+           (id, project_id, session_id, member_id, agent_id, sprint_id, story_ref, branch, files_json, intent, status, version, seq, updated_at, expires_at, ttl_seconds, symbols_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -535,23 +530,10 @@ export class SqliteStorage implements StoragePort {
           updatedAt,
           expiresAt,
           ttlSeconds,
+          symbols ? JSON.stringify(symbols) : null,
         );
 
-      // Link story -> files in Graph Brain
-      if (input.storyRef) {
-        const storyNode = this.upsertGraphNodeInternal({
-          projectId: input.projectId,
-          scope: 'team',
-          kind: 'story',
-          refId: input.storyRef,
-          label: `Story ${input.storyRef}`,
-          metadata: { sprintId },
-        });
-        for (const f of normalizedFiles) {
-          const fileNode = this.upsertFileNodeInternal(input.projectId, f);
-          this.linkGraphNodesInternal(input.projectId, storyNode.id, fileNode.id, 'affects');
-        }
-      }
+      this.linkStoryToFiles(input.projectId, sprintId, input.storyRef, normalizedFiles);
 
       const claim: WipClaim = {
         id,
@@ -563,6 +545,7 @@ export class SqliteStorage implements StoragePort {
         storyRef: input.storyRef,
         branch: input.branch,
         files: normalizedFiles,
+        symbols,
         intent: input.intent,
         status: 'active',
         version: 1,
@@ -572,6 +555,114 @@ export class SqliteStorage implements StoragePort {
       };
       return { claim, conflicts };
     });
+  }
+
+  updateWip(input: UpdateWipInput): ClaimWipResult {
+    const files = normalizeRepoPaths(input.files);
+    if (files.length === 0) {
+      throw new VerificationGateError('WIP claim must include at least one valid repository file path');
+    }
+    const symbols = normalizeSymbols(input.symbols, files);
+    return this.withTransaction(() => {
+      this.expireStaleWips(input.projectId);
+      const row = this.db
+        .prepare('SELECT * FROM wip_claims WHERE project_id = ? AND id = ?')
+        .get(input.projectId, input.claimId) as SqlRow | undefined;
+      if (!row) throw new NotFoundError('wip', input.claimId);
+      const current = this.mapWip(row);
+      if (current.status !== 'active') {
+        throw new InvalidStateTransitionError('wip', current.status, 'active');
+      }
+      if (current.sessionId !== input.sessionId) {
+        throw new ForbiddenError(`WIP ${input.claimId} is owned by session "${current.sessionId}"`, {
+          ownerSessionId: current.sessionId,
+          ownerMemberId: current.memberId,
+        });
+      }
+
+      const conflicts = this.findConflicts(input.projectId, input.sessionId, { files, symbols });
+      const updatedAt = nowIso();
+      const expiresAt = addSecondsIso(Number(row.ttl_seconds));
+      const version = current.version + 1;
+      const seq = this.appendAudit({
+        projectId: input.projectId,
+        actorType: 'agent',
+        actorId: current.agentId,
+        sessionId: input.sessionId,
+        action: 'wip.updated',
+        targetKind: 'wip',
+        targetId: input.claimId,
+        payload: { files, symbols, conflicts: conflicts.length },
+        summary: `${current.memberId}/${current.agentId} now holds ${files.length} file(s) on ${current.branch}`,
+      });
+      this.db
+        .prepare(
+          `UPDATE wip_claims
+           SET files_json = ?, symbols_json = ?, version = ?, seq = ?, updated_at = ?, expires_at = ?
+           WHERE project_id = ? AND id = ? AND version = ?`,
+        )
+        .run(
+          JSON.stringify(files),
+          symbols ? JSON.stringify(symbols) : null,
+          version,
+          seq,
+          updatedAt,
+          expiresAt,
+          input.projectId,
+          input.claimId,
+          current.version,
+        );
+      const added = files.filter((f) => !current.files.includes(f));
+      this.linkStoryToFiles(input.projectId, current.sprintId, current.storyRef, added);
+      return { claim: { ...current, files, symbols, version, seq, updatedAt, expiresAt }, conflicts };
+    });
+  }
+
+  /** Conflicts occur across different sessions, even for one member running two agents. */
+  private findConflicts(
+    projectId: string,
+    sessionId: string,
+    claim: Pick<WipClaim, 'files' | 'symbols'>,
+  ): ConflictInfo[] {
+    return this.listActiveWips(projectId)
+      .filter((other) => other.sessionId !== sessionId)
+      .flatMap((other) =>
+        overlapsBetween(claim, other)
+          .filter((o) => o.level === 'same')
+          .map((o) => ({
+            file: o.file,
+            ...(o.symbols.length > 0 ? { symbols: o.symbols } : {}),
+            conflictingClaimId: other.id,
+            memberId: other.memberId,
+            agentId: other.agentId,
+            sessionId: other.sessionId,
+            branch: other.branch,
+            intent: other.intent,
+            storyRef: other.storyRef,
+          })),
+      );
+  }
+
+  /** Links story -> files in Graph Brain. */
+  private linkStoryToFiles(
+    projectId: string,
+    sprintId: string,
+    storyRef: string | undefined,
+    files: readonly string[],
+  ): void {
+    if (!storyRef || files.length === 0) return;
+    const storyNode = this.upsertGraphNodeInternal({
+      projectId,
+      scope: 'team',
+      kind: 'story',
+      refId: storyRef,
+      label: `Story ${storyRef}`,
+      metadata: { sprintId },
+    });
+    for (const f of files) {
+      const fileNode = this.upsertFileNodeInternal(projectId, f);
+      this.linkGraphNodesInternal(projectId, storyNode.id, fileNode.id, 'affects');
+    }
   }
 
   releaseWip(input: ReleaseWipInput): WipClaim {
@@ -1636,6 +1727,7 @@ export class SqliteStorage implements StoragePort {
       storyRef: r.story_ref ? String(r.story_ref) : undefined,
       branch: String(r.branch),
       files: JSON.parse(String(r.files_json)) as string[],
+      symbols: r.symbols_json ? (JSON.parse(String(r.symbols_json)) as Record<string, string[]>) : undefined,
       intent: String(r.intent),
       status: String(r.status) as WipClaim['status'],
       version: Number(r.version),

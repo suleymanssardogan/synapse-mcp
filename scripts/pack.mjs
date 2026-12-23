@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { build } from 'esbuild';
 
 const out = 'build/synapse-team';
-const external = ['commander', 'fastify', 'zod', '@modelcontextprotocol/sdk'];
+const external = ['commander', 'fastify', 'zod', '@modelcontextprotocol/sdk', '@vscode/tree-sitter-wasm'];
 fs.rmSync('build', { recursive: true, force: true });
 
 await build({

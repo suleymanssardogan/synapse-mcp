@@ -129,10 +129,10 @@ program
     let last = '';
     for (;;) {
       try {
-        const { files, overlaps } = await syncOnce(root);
+        const { files, overlaps, nearby } = await syncOnce(root);
         const line = overlaps.length
           ? `OVERLAP: ${overlaps.join(', ')}`
-          : `${files.length} unmerged file(s), no overlap`;
+          : `${files.length} unmerged file(s), no overlap${nearby.length ? `; other functions in use: ${nearby.join(', ')}` : ''}`;
         if (line !== last) console.log(line);
         last = line;
       } catch (err) {

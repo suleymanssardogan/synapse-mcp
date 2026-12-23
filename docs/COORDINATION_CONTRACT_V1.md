@@ -9,11 +9,17 @@ separates server guarantees from behavior that participating agents must honor.
   Matching paths conflict across different sessions, including different branches
   or two agents belonging to the same member. Claims in the same session do not
   conflict with each other.
+- A claim may name the functions it touches per file (`symbols`). When both claims
+  name functions for a file, they conflict only if a function, or a class and one
+  of its members, matches. A file without names is claimed as a whole. Import
+  lines never conflict.
+- `PUT /api/v1/wip/:id` replaces an active claim's files and functions and renews
+  its lease without releasing it. Only the owner session may do this.
 - A conflict is a warning: the server persists the new active claim and returns
   `conflicts`. The agent must stop editing, coordinate, and release its conflicting
   claim. A successful HTTP response alone is not permission to edit.
 - Claims do not intercept filesystem writes, merge Git branches, transmit WIP
-  source contents, or reserve symbols. Unregistered edits remain invisible.
+  source contents (function names are sent), or lock functions. Unregistered edits remain invisible.
 - Only the claimed owner session can release a claim through the normal API;
   the admin role may force release. Session IDs are supplied by clients sharing
   the project agent token. This is cooperative coordination, not authenticated

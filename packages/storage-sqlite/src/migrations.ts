@@ -203,8 +203,14 @@ CREATE TABLE IF NOT EXISTS invites (
 );
 `;
 
+// Functions touched per file, as JSON. NULL means the claim covers whole files.
+export const MIGRATION_004_WIP_SYMBOLS = `
+ALTER TABLE wip_claims ADD COLUMN symbols_json TEXT;
+`;
+
 export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
   { version: 1, sql: MIGRATION_001_INIT },
   { version: 2, sql: MIGRATION_002_WIP_TTL },
   { version: 3, sql: MIGRATION_003_MEMBERS },
+  { version: 4, sql: MIGRATION_004_WIP_SYMBOLS },
 ];

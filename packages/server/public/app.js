@@ -107,8 +107,8 @@ const time = (iso) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', mi
 const label = (name) => name.charAt(0).toLocaleUpperCase() + name.slice(1);
 const list = (names) => new Intl.ListFormat('en').format(names.map(label));
 const base = (file) => file.split('/').pop();
-const fileChip = (file, hot) =>
-  el('button', { class: hot ? 'file hot' : 'file', title: file, onclick: () => showImpact(file) }, base(file));
+const fileChip = (file, hot, symbols) =>
+  el('button', { class: hot ? 'file hot' : 'file', title: symbols ? `${file}: ${symbols.join(', ')}` : file, onclick: () => showImpact(file) }, base(file));
 
 function render() {
   const hot = new Set(data.conflicts.map((c) => c.file));
@@ -139,6 +139,7 @@ function byBranch(wips) {
     if (!g) groups.set(key, { ...w, files: [...w.files] });
     else {
       g.files = [...new Set([...g.files, ...w.files])];
+      g.symbols = { ...g.symbols, ...w.symbols };
       if (w.expiresAt > g.expiresAt) g.expiresAt = w.expiresAt;
       // A described intent says more than the guard's generic one.
       if (g.intent.startsWith('Editing on ')) g.intent = w.intent;
@@ -174,7 +175,7 @@ function renderNow(hot) {
 
   $('conflicts').replaceChildren(...data.conflicts.map((c) =>
     el('div', { class: 'card conflict' },
-      el('div', {}, el('b', {}, c.file), el('div', { class: 'soft' }, `Talk to each other before merging: ${list(c.members)}`)),
+      el('div', {}, el('b', {}, c.symbols.length ? `${c.file}: ${c.symbols.join(', ')}` : c.file), el('div', { class: 'soft' }, `Talk to each other before merging: ${list(c.members)}`)),
       el('button', { class: 'chip', onclick: () => showImpact(c.file) }, 'What it affects'))));
 
   const people = [...new Set([...data.activeWips.map((w) => w.memberId), ...data.activeSessions.map((s) => s.memberId), ...data.members.map((m) => m.name)])];
@@ -188,7 +189,7 @@ function renderNow(hot) {
         el('div', {}, el('b', {}, label(name)), el('small', {}, agents || (online ? 'Connected, not editing' : 'Offline')))),
       ...byBranch(wips).map((w) => el('div', { class: 'work' },
         el('div', {}, w.intent),
-        el('div', { class: 'files' }, ...w.files.map((f) => fileChip(f, hot.has(f)))),
+        el('div', { class: 'files' }, ...w.files.map((f) => fileChip(f, hot.has(f), w.symbols?.[f]))),
         el('small', { class: 'soft' }, `${w.branch}, ${remaining(w.expiresAt)}`))));
   }), 'Nobody has joined yet. Use Invite to add a teammate.');
 

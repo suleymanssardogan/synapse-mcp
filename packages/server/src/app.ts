@@ -21,6 +21,7 @@ import {
   TeamMember,
   WorkflowProfile,
   WorkflowProfileSchema,
+  describeOverlap,
 } from '@synapse-mcp/core';
 
 export interface HubServerOptions {
@@ -80,6 +81,9 @@ const HeartbeatBody = z.object({
   ttlSeconds: z.number().int().positive().optional(),
 });
 
+/** Function names per file. Leave a file out to claim all of it. */
+const SymbolsBody = z.record(z.string(), z.array(z.string().min(1).max(200)).max(500)).optional();
+
 const ClaimWipBody = z.object({
   sessionId: z.string().min(1),
   memberId: z.string().min(1),
@@ -88,8 +92,15 @@ const ClaimWipBody = z.object({
   storyRef: z.string().optional(),
   branch: z.string().min(1),
   files: z.array(z.string().min(1)).min(1),
+  symbols: SymbolsBody,
   intent: z.string().min(1).max(500),
   ttlSeconds: z.number().int().positive().optional(),
+});
+
+const UpdateWipBody = z.object({
+  sessionId: z.string().min(1),
+  files: z.array(z.string().min(1)).min(1),
+  symbols: SymbolsBody,
 });
 
 const ProposeDecisionBody = z.object({
@@ -307,10 +318,11 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
     if (evt.type === 'wip.conflict') {
       const { claim, conflicts } = evt.data as ClaimWipResult;
       for (const c of conflicts.filter((c) => c.memberId !== claim.memberId)) {
-        const key = `${c.file}|${[c.memberId, claim.memberId].sort().join()}`;
+        const what = describeOverlap(c.file, c.symbols);
+        const key = `${what}|${[c.memberId, claim.memberId].sort().join()}`;
         if (announced.has(key)) continue;
         announced.add(key);
-        options.notify(`Synapse: ${claim.memberId} and ${c.memberId} are both editing ${c.file}`);
+        options.notify(`Synapse: ${claim.memberId} and ${c.memberId} are both editing ${what}`);
       }
     }
     if (evt.type === 'contract.proposed' || evt.type === 'decision.proposed') {
@@ -625,6 +637,22 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
         events.emit('event', { type: 'wip.conflict', data: result });
       } else {
         events.emit('event', { type: 'wip.claimed', data: result.claim });
+      }
+      return result;
+    });
+
+    api.put('/wip/:id', async (req: AuthedRequest, reply) => {
+      const { id } = req.params as { id: string };
+      const body = UpdateWipBody.parse(req.body);
+      const owner = storage.getWipOwner(projectId, id);
+      if (req.member && owner && owner !== req.member.name) {
+        return forbidden(reply, 'WIP claim belongs to another member');
+      }
+      const result = storage.updateWip({ ...body, projectId, claimId: id });
+      if (result.conflicts.length > 0) {
+        events.emit('event', { type: 'wip.conflict', data: result });
+      } else {
+        events.emit('event', { type: 'wip.updated', data: result.claim });
       }
       return result;
     });
