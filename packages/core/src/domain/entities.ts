@@ -251,7 +251,7 @@ export const GraphNodeSchema = z.object({
   kind: GraphNodeKindSchema,
   refId: z.string().min(1),
   label: z.string().min(1).max(240),
-  metadata: z.record(z.unknown()).default({}),
+  metadata: z.record(z.string(), z.unknown()).default({}),
   updatedAt: z.string(),
 });
 export type GraphNode = z.infer<typeof GraphNodeSchema>;

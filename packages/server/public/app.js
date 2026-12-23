@@ -1,0 +1,361 @@
+'use strict';
+// All team content is written with textContent only: it comes from agents and is untrusted.
+const $ = (id) => document.getElementById(id);
+let token = sessionStorage.getItem('synapse-token');
+let me;
+let data;
+let stream;
+let timer;
+
+function el(tag, attrs = {}, ...kids) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'onclick') node.addEventListener('click', v);
+    else node.setAttribute(k, v);
+  }
+  node.append(...kids.filter((k) => k !== null && k !== undefined && k !== false));
+  return node;
+}
+const empty = (text) => el('p', { class: 'empty' }, text);
+const fill = (id, nodes, fallback) => $(id).replaceChildren(...(nodes.length ? nodes : [empty(fallback)]));
+
+async function api(path, options = {}) {
+  const res = await fetch(`/api/v1${path}`, {
+    ...options,
+    headers: {
+      authorization: `Bearer ${token}`,
+      ...(options.body ? { 'content-type': 'application/json' } : {}),
+    },
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(body.message || `Request failed (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  return body;
+}
+
+function showGate(message = '') {
+  stream?.abort();
+  clearInterval(timer);
+  sessionStorage.removeItem('synapse-token');
+  $('app').hidden = true;
+  $('gate').hidden = false;
+  $('gate-error').textContent = message;
+}
+
+async function start() {
+  try {
+    me = await api('/me');
+    await refresh();
+  } catch (err) {
+    showGate(err.status === 401 ? 'That key was not accepted. Check it and try again.' : err.message);
+    return;
+  }
+  sessionStorage.setItem('synapse-token', token);
+  $('gate').hidden = true;
+  $('app').hidden = false;
+  $('project').textContent = me.projectId;
+  $('team-btn').hidden = me.role !== 'admin';
+  showView('now');
+  listen();
+  timer = setInterval(safeRefresh, 15000); // leases expire without an event
+}
+
+async function refresh() {
+  data = await api('/overview');
+  render();
+}
+const safeRefresh = () =>
+  refresh().catch((err) => {
+    if (err.status === 401) showGate('Your key no longer works.');
+    else setLink(false);
+  });
+
+function setLink(on) {
+  $('link').className = on ? 'lamp on' : 'lamp';
+  $('link').textContent = on ? 'live' : 'reconnecting';
+}
+
+// EventSource cannot send an Authorization header, so the stream is read with fetch.
+async function listen() {
+  stream = new AbortController();
+  const { signal } = stream;
+  while (!signal.aborted) {
+    try {
+      const res = await fetch('/api/v1/events', { headers: { authorization: `Bearer ${token}` }, signal });
+      if (!res.ok) throw new Error('stream refused');
+      setLink(true);
+      const reader = res.body.getReader();
+      let pending;
+      for (;;) {
+        const { done } = await reader.read();
+        if (done) break;
+        clearTimeout(pending);
+        pending = setTimeout(safeRefresh, 150);
+      }
+    } catch {
+      if (signal.aborted) return;
+    }
+    setLink(false);
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+}
+
+const time = (iso) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+const label = (name) => name.charAt(0).toLocaleUpperCase() + name.slice(1);
+const list = (names) => new Intl.ListFormat('en').format(names.map(label));
+const base = (file) => file.split('/').pop();
+const fileChip = (file, hot) =>
+  el('button', { class: hot ? 'file hot' : 'file', title: file, onclick: () => showImpact(file) }, base(file));
+
+function render() {
+  const hot = new Set(data.conflicts.map((c) => c.file));
+  announce();
+  renderNow(hot);
+  renderApprovals();
+  renderBoard();
+  renderMemory();
+  renderMembers();
+  $('n-review').textContent = data.pendingApprovals.length || '';
+  movePill();
+}
+
+function headline() {
+  const [first, ...rest] = data.conflicts;
+  if (first) return `${list(first.members)} are both editing ${base(first.file)}${rest.length ? `, plus ${rest.length} more` : ''}.`;
+  const busy = new Set(data.activeWips.map((w) => w.memberId)).size;
+  if (!busy) return 'Nobody is editing right now.';
+  return `${busy} ${busy === 1 ? 'person is' : 'people are'} working, with no overlaps.`;
+}
+
+// The guard claims file by file; show one block per agent and branch.
+function byBranch(wips) {
+  const groups = new Map();
+  for (const w of wips) {
+    const key = `${w.agentId} ${w.branch}`;
+    const g = groups.get(key);
+    if (!g) groups.set(key, { ...w, files: [...w.files] });
+    else {
+      g.files = [...new Set([...g.files, ...w.files])];
+      if (w.expiresAt > g.expiresAt) g.expiresAt = w.expiresAt;
+      // A described intent says more than the guard's generic one.
+      if (g.intent.startsWith('Editing on ')) g.intent = w.intent;
+    }
+  }
+  return [...groups.values()];
+}
+function remaining(iso) {
+  const minutes = Math.max(1, Math.round((new Date(iso) - Date.now()) / 60000));
+  return minutes < 90 ? `held for ${minutes} more min` : `held until ${time(iso)}`;
+}
+
+// Announce a collision once, when it first appears.
+let known;
+function announce() {
+  const now = new Set(data.conflicts.map((c) => `${c.file}|${c.members.join()}`));
+  if (known) {
+    for (const c of data.conflicts.filter((c) => !known.has(`${c.file}|${c.members.join()}`))) {
+      const toast = el('div', { class: 'toast' }, `${list(c.members)} just overlapped on ${base(c.file)}`);
+      $('toasts').append(toast);
+      setTimeout(() => toast.remove(), 6000);
+    }
+  }
+  known = now;
+}
+
+function renderNow(hot) {
+  $('headline').textContent = headline();
+  const waiting = data.pendingApprovals.length;
+  $('subline').textContent = waiting
+    ? `${waiting} ${waiting === 1 ? 'change is' : 'changes are'} waiting for review.`
+    : 'Nothing is waiting for review.';
+
+  $('conflicts').replaceChildren(...data.conflicts.map((c) =>
+    el('div', { class: 'card conflict' },
+      el('div', {}, el('b', {}, c.file), el('div', { class: 'soft' }, `Talk to each other before merging: ${list(c.members)}`)),
+      el('button', { class: 'chip', onclick: () => showImpact(c.file) }, 'What it affects'))));
+
+  const people = [...new Set([...data.activeWips.map((w) => w.memberId), ...data.activeSessions.map((s) => s.memberId), ...data.members.map((m) => m.name)])];
+  fill('people', people.map((name) => {
+    const wips = data.activeWips.filter((w) => w.memberId === name);
+    const online = data.activeSessions.some((s) => s.memberId === name);
+    const agents = [...new Set(wips.map((w) => w.agentId))].join(', ');
+    return el('article', { class: wips.length ? 'person' : 'person idle' },
+      el('div', { class: 'who' },
+        el('span', { class: online ? 'avatar online' : 'avatar', 'aria-hidden': 'true' }, label(name).slice(0, 1)),
+        el('div', {}, el('b', {}, label(name)), el('small', {}, agents || (online ? 'Connected, not editing' : 'Offline')))),
+      ...byBranch(wips).map((w) => el('div', { class: 'work' },
+        el('div', {}, w.intent),
+        el('div', { class: 'files' }, ...w.files.map((f) => fileChip(f, hot.has(f)))),
+        el('small', { class: 'soft' }, `${w.branch}, ${remaining(w.expiresAt)}`))));
+  }), 'Nobody has joined yet. Use Invite to add a teammate.');
+
+  const { warnings, decided, averageWaitMinutes } = data.stats;
+  $('stats').textContent = [
+    `${warnings} ${warnings === 1 ? 'overlap' : 'overlaps'} caught before an edit`,
+    decided ? `reviews answered in ${averageWaitMinutes} min on average` : null,
+  ].filter(Boolean).join(' · ');
+  $('export').hidden = me.role !== 'admin';
+
+  fill('log', [...data.deltaEvents].reverse().slice(0, 8).map((e) =>
+    el('li', {}, el('time', {}, time(e.timestamp)), el('span', {}, e.summary))), 'No activity yet.');
+}
+
+async function showImpact(file) {
+  $('sheet-title').textContent = file;
+  $('impact').replaceChildren(empty('Looking up links…'));
+  if (!$('sheet').open) $('sheet').showModal();
+  try {
+    const res = await api(`/graph/impact?kind=file&refId=${encodeURIComponent(file)}&depth=3`);
+    fill('impact', res.impacted.length
+      ? [el('ul', {}, ...res.impacted.map((i) => el('li', {}, el('span', {}, i.node.label), el('span', { class: 'badge' }, i.node.kind))))]
+      : [], 'Nothing else is linked to this file yet.');
+  } catch (err) {
+    $('impact').replaceChildren(el('p', { class: 'error' }, err.message));
+  }
+}
+
+async function decide(item, decision, reason) {
+  try {
+    await api(`/approvals/${item.id}/decide`, {
+      method: 'POST',
+      body: JSON.stringify({ targetKind: item.kind, decision, reviewer: me.name, reason: reason || undefined }),
+    });
+    await refresh();
+  } catch (err) {
+    window.alert(err.message);
+  }
+}
+
+function detailOf(item) {
+  const m = data.memory;
+  if (item.kind === 'decision') return m.decisions.find((d) => d.id === item.id)?.decision;
+  if (item.kind === 'contract') return m.contracts.find((c) => c.id === item.id)?.schema;
+  return data.openHandoffs.find((h) => h.id === item.id)?.summary;
+}
+
+function renderApprovals() {
+  // A live refresh must not wipe a reason someone is still typing.
+  if (document.activeElement?.tagName === 'TEXTAREA') return;
+  fill('approvals', data.pendingApprovals.map((item) => {
+    const why = el('textarea', { rows: 2, placeholder: 'Why not? The agent will see this.', 'aria-label': 'Rejection reason' });
+    why.hidden = true;
+    return el('article', { class: 'card' },
+      el('span', { class: item.breaking ? 'badge breaking' : 'badge' }, item.breaking ? `Breaking ${item.kind}` : label(item.kind)),
+      el('h3', {}, item.title),
+      el('div', { class: 'soft' }, `Proposed by ${item.proposedBy}`),
+      el('pre', {}, detailOf(item) || 'No details provided.'),
+      why,
+      me.role === 'admin'
+        ? el('div', { class: 'actions' },
+            el('button', { class: 'primary', onclick: () => decide(item, 'approve') }, 'Approve'),
+            el('button', {
+              class: 'chip',
+              onclick: () => {
+                if (why.hidden) { why.hidden = false; why.focus(); } else decide(item, 'reject', why.value.trim());
+              },
+            }, 'Reject'))
+        : el('div', { class: 'soft' }, 'Waiting for an admin.'));
+  }), 'Nothing to review. New proposals show up here.');
+}
+
+function renderBoard() {
+  const all = [...data.openHandoffs, ...data.memory.handoffs.filter((h) => !data.openHandoffs.some((o) => o.id === h.id))];
+  const cols = [['open', 'Waiting'], ['in_progress', 'In progress'], ['pending_approval', 'Needs sign-off'], ['done', 'Done']];
+  $('board').replaceChildren(...cols.map(([status, title]) => {
+    const items = all.filter((h) => h.status === status);
+    return el('div', { class: 'col' }, el('h2', {}, `${title} · ${items.length}`),
+      ...(items.length ? items.map((h) => el('article', {},
+        el('b', {}, h.title),
+        el('div', { class: 'soft' }, `${label(h.fromMemberId)} to ${h.toRole}`),
+        el('p', {}, h.summary),
+        h.dodChecklist.length ? el('small', { class: 'soft' }, `${h.dodChecklist.filter((d) => d.verified).length} of ${h.dodChecklist.length} checks done`) : null)) : [empty('Empty')]));
+  }));
+}
+
+function renderMemory() {
+  const q = $('search').value.trim().toLowerCase();
+  const rows = [
+    ...data.memory.decisions.map((d) => ['Decision', d.title, `${d.context}\n${d.decision}`]),
+    ...data.memory.contracts.map((c) => ['Contract', `${c.name} ${c.contractVersion}`, c.schema]),
+    ...data.memory.lessons.map((l) => ['Lesson', l.symptom, `Cause: ${l.rootCause}\nFix: ${l.resolution}`]),
+  ].filter((r) => !q || r.join(' ').toLowerCase().includes(q));
+  // Keep entries the reader opened from snapping shut on a live refresh.
+  const open = new Set([...document.querySelectorAll('#memory details[open]')].map((d) => d.dataset.key));
+  fill('memory', rows.map(([kind, title, body]) => {
+    const key = `${kind}:${title}`;
+    const node = el('details', { 'data-key': key },
+      el('summary', {}, el('span', { class: 'badge' }, kind), ` ${title}`),
+      el('p', {}, body));
+    node.open = open.has(key);
+    return node;
+  }), q ? 'Nothing matches that search.' : 'Agents have not recorded anything yet.');
+}
+
+function renderMembers() {
+  fill('members', data.members.map((m) =>
+    el('li', {}, label(m.name), el('button', {
+      class: 'chip',
+      onclick: async () => {
+        if (!window.confirm(`Remove ${m.name}? Their key stops working now.`)) return;
+        await api(`/members/${m.id}`, { method: 'DELETE' }).catch((e) => window.alert(e.message));
+        await safeRefresh();
+      },
+    }, 'Remove'))), 'No teammates yet.');
+}
+
+function showView(name) {
+  for (const panel of document.querySelectorAll('[data-panel]')) panel.hidden = panel.dataset.panel !== name;
+  for (const tab of document.querySelectorAll('#tabs [role=tab]')) tab.setAttribute('aria-selected', String(tab.dataset.view === name));
+  movePill();
+}
+function movePill() {
+  const tab = document.querySelector('#tabs [aria-selected=true]');
+  if (!tab) return;
+  $('pill').style.width = `${tab.offsetWidth}px`;
+  $('pill').style.transform = `translateX(${tab.offsetLeft}px)`;
+}
+
+$('gate').addEventListener('submit', (e) => {
+  e.preventDefault();
+  token = $('token').value.trim();
+  $('token').value = '';
+  start();
+});
+$('leave').addEventListener('click', () => showGate());
+$('team-btn').addEventListener('click', () => $('team').showModal());
+for (const button of document.querySelectorAll('[data-close]')) {
+  button.addEventListener('click', () => button.closest('dialog').close());
+}
+for (const tab of document.querySelectorAll('#tabs [role=tab]')) {
+  tab.addEventListener('click', () => showView(tab.dataset.view));
+}
+window.addEventListener('resize', movePill);
+document.fonts?.ready.then(movePill);
+$('export').addEventListener('click', async () => {
+  try {
+    const blob = new Blob([JSON.stringify(await api('/audit/export'), null, 2)], { type: 'application/json' });
+    const link = el('a', { href: URL.createObjectURL(blob), download: `${me.projectId}-history.json` });
+    link.click();
+    URL.revokeObjectURL(link.href);
+  } catch (err) {
+    window.alert(err.message);
+  }
+});
+$('search').addEventListener('input', () => renderMemory());
+$('invite').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try {
+    const res = await api('/invites', { method: 'POST', body: JSON.stringify({ name: $('invite-name').value.trim() }) });
+    const local = ['127.0.0.1', 'localhost'].includes(location.hostname);
+    const url = local ? 'http://<your-network-ip>:' + location.port : location.origin;
+    $('invite-out').textContent = `synapse join ${url} ${res.code}`;
+  } catch (err) {
+    $('invite-out').textContent = err.message;
+  }
+});
+
+if (token) start();
+else showGate();

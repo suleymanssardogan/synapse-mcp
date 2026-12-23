@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomUUID, randomBytes } from 'node:crypto';
 import {
   AgentHandoff,
   AgentSession,
@@ -36,6 +36,8 @@ import {
   ShareLessonInput,
   SharedLesson,
   StoragePort,
+  TeamMember,
+  TeamStats,
   UpdateHandoffInput,
   VerificationGateError,
   WipClaim,
@@ -224,6 +226,89 @@ export class SqliteStorage implements StoragePort {
          VALUES (?, ?, ?, ?, ?)`,
       )
       .run(projectId, entityKind, key, targetId, nowIso());
+  }
+
+  // ---- Team members & invites ----
+
+  private hashSecret(value: string): string {
+    return createHash('sha256').update(value).digest('hex');
+  }
+
+  createInvite(projectId: string, name: string, ttlSeconds = 86400): { code: string; expiresAt: string } {
+    const code = `syn_inv_${randomBytes(16).toString('hex')}`;
+    const expiresAt = addSecondsIso(ttlSeconds);
+    return this.withTransaction(() => {
+      if (this.listMembers(projectId).some((m) => m.name === name)) {
+        throw new VerificationGateError(`Member "${name}" already exists. Revoke them first.`);
+      }
+      this.db
+        .prepare('INSERT INTO invites (code_hash, project_id, name, expires_at) VALUES (?, ?, ?, ?)')
+        .run(this.hashSecret(code), projectId, name, expiresAt);
+      return { code, expiresAt };
+    });
+  }
+
+  redeemInvite(projectId: string, code: string): { member: TeamMember; token: string } {
+    return this.withTransaction(() => {
+      const codeHash = this.hashSecret(code);
+      const row = this.db
+        .prepare(
+          'SELECT name FROM invites WHERE code_hash = ? AND project_id = ? AND used_at IS NULL AND expires_at > ?',
+        )
+        .get(codeHash, projectId, nowIso()) as SqlRow | undefined;
+      if (!row) throw new VerificationGateError('Invite code is invalid, expired or already used');
+
+      const name = String(row.name);
+      if (this.listMembers(projectId).some((m) => m.name === name)) {
+        throw new VerificationGateError(`Member "${name}" already exists`);
+      }
+      const token = `syn_mb_${randomBytes(24).toString('hex')}`;
+      const member: TeamMember = { id: `mbr_${randomUUID().slice(0, 10)}`, name, createdAt: nowIso() };
+      this.db
+        .prepare('INSERT INTO members (id, project_id, name, token_hash, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run(member.id, projectId, name, this.hashSecret(token), member.createdAt);
+      this.db.prepare('UPDATE invites SET used_at = ? WHERE code_hash = ?').run(nowIso(), codeHash);
+      return { member, token };
+    });
+  }
+
+  findMemberByToken(projectId: string, token: string): TeamMember | undefined {
+    const r = this.db
+      .prepare(
+        'SELECT id, name, created_at FROM members WHERE project_id = ? AND token_hash = ? AND revoked_at IS NULL',
+      )
+      .get(projectId, this.hashSecret(token)) as SqlRow | undefined;
+    return r ? { id: String(r.id), name: String(r.name), createdAt: String(r.created_at) } : undefined;
+  }
+
+  listMembers(projectId: string): TeamMember[] {
+    const rows = this.db
+      .prepare(
+        'SELECT id, name, created_at FROM members WHERE project_id = ? AND revoked_at IS NULL ORDER BY created_at',
+      )
+      .all(projectId) as SqlRow[];
+    return rows.map((r) => ({ id: String(r.id), name: String(r.name), createdAt: String(r.created_at) }));
+  }
+
+  revokeMember(projectId: string, memberId: string): boolean {
+    const res = this.db
+      .prepare('UPDATE members SET revoked_at = ? WHERE project_id = ? AND id = ? AND revoked_at IS NULL')
+      .run(nowIso(), projectId, memberId);
+    return Number(res.changes) > 0;
+  }
+
+  getSessionOwner(projectId: string, sessionId: string): string | undefined {
+    const r = this.db
+      .prepare('SELECT member_id FROM sessions WHERE project_id = ? AND session_id = ?')
+      .get(projectId, sessionId) as SqlRow | undefined;
+    return r ? String(r.member_id) : undefined;
+  }
+
+  getWipOwner(projectId: string, claimId: string): string | undefined {
+    const r = this.db
+      .prepare('SELECT member_id FROM wip_claims WHERE project_id = ? AND id = ?')
+      .get(projectId, claimId) as SqlRow | undefined;
+    return r ? String(r.member_id) : undefined;
   }
 
   // ---- Sessions ----
@@ -1307,6 +1392,59 @@ export class SqliteStorage implements StoragePort {
     ).map((r) => this.mapHandoff(r));
 
     return { decisions, contracts, lessons, handoffs };
+  }
+
+  // ---- Insights ----
+
+  recordWarning(projectId: string, memberId: string, file: string, holders: string[]): void {
+    this.withTransaction(() => {
+      this.appendAudit({
+        projectId,
+        actorType: 'system',
+        actorId: memberId,
+        action: 'guard.warned',
+        targetKind: 'file',
+        targetId: file,
+        payload: { holders },
+        summary: `${memberId} was warned before editing ${file}, held by ${holders.join(', ')}`.slice(0, 500),
+      });
+    });
+  }
+
+  getStats(projectId: string): TeamStats {
+    const warned = this.db
+      .prepare("SELECT COUNT(*) AS n FROM audit_events WHERE project_id = ? AND action = 'guard.warned'")
+      .get(projectId) as SqlRow;
+    const wait = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n, AVG((julianday(a.timestamp) - julianday(t.created_at)) * 1440) AS minutes
+         FROM audit_events a
+         JOIN (SELECT id, created_at FROM decisions UNION ALL SELECT id, created_at FROM contracts) t
+           ON t.id = a.target_id
+         WHERE a.project_id = ? AND a.action IN ('approval.approve', 'approval.reject')`,
+      )
+      .get(projectId) as SqlRow;
+    return {
+      warnings: Number(warned.n),
+      decided: Number(wait.n),
+      averageWaitMinutes: Math.round(Number(wait.minutes ?? 0)),
+    };
+  }
+
+  exportAudit(projectId: string): AuditEvent[] {
+    const out: AuditEvent[] = [];
+    let since = 0;
+    for (;;) {
+      const page = this.listAuditEvents(projectId, since, 200);
+      const fresh = page.filter((e) => e.seq > since);
+      if (fresh.length === 0) return out.sort((a, b) => a.seq - b.seq);
+      out.push(...fresh);
+      since = Math.max(...fresh.map((e) => e.seq));
+    }
+  }
+
+  backupTo(file: string): void {
+    this.db.prepare('VACUUM INTO ?').run(file);
   }
 
   listAuditEvents(projectId: string, sinceSeq = 0, limit = 50): AuditEvent[] {

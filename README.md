@@ -54,6 +54,50 @@ node packages/cli/dist/bin.js doctor
 
 ---
 
+## Team setup (self-hosted, with dashboard)
+
+Try it with sample data first: `npm install && npm run demo`, then open http://127.0.0.1:4747.
+
+**Host (one machine on your network):**
+```bash
+npm install && npm run build
+# in your project folder; CLI = /path/to/synapse-mcp/packages/cli/dist/bin.js
+node $CLI init --project my-app
+node $CLI hub start --host 0.0.0.0
+node $CLI invite ayse --url http://192.168.1.20:4747   # second terminal, one per teammate
+```
+
+**Teammate:** clone and build synapse-mcp, then in the project folder run the printed
+`node $CLI join <url> <code>` and add the printed MCP config to the coding agent.
+
+**Guard (Claude Code):** run `node $CLI guard install` in the project folder. Before an edit,
+Claude Code asks you if a teammate holds that file (`--strict` blocks instead). After an edit the
+file is claimed automatically, and claims are released when the session ends. If the hub is
+unreachable the guard stays out of the way. Other coding agents still rely on the MCP tools.
+
+**Watcher (any editor or agent):** `synapse watch` claims every file your checkout changed
+that the main branch does not have yet, and releases them once merged.
+
+**Notifications:** set `SYNAPSE_SLACK_WEBHOOK` (a Slack incoming webhook URL), or `SYNAPSE_TELEGRAM_TOKEN` and
+`SYNAPSE_TELEGRAM_CHAT`, before `synapse hub start`.
+
+**Backup:** `synapse backup` writes a copy of the hub database.
+
+**Single-file install:** `npm run pack:team` creates `synapse-team-<version>.tgz`. A teammate runs
+`npm install -g ./synapse-team-<version>.tgz` and gets the `synapse` command.
+
+**Dashboard (Synapse Tower):** open the hub URL and paste a key from
+`~/.synapse/credentials/<project>.json`. It shows who holds which file, collisions,
+approval requests (admin key only), handoffs, team memory and the audit log.
+
+**Security notes**
+- Each member gets a personal agent key. The hub takes their identity from that key,
+  so they cannot act under a teammate's name. Admins can revoke keys from the dashboard.
+- The shared `agentToken` from `init` still works for backward compatibility and does not
+  identify anyone. Do not hand it to teammates.
+- The hub speaks plain HTTP. Use it only on a trusted network or a private VPN such as
+  Tailscale. Do not expose it to the internet.
+
 ## Monorepo Architecture
 
 | Package | Responsibility |

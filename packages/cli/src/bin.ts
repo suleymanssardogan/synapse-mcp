@@ -8,8 +8,13 @@ import {
   runDoctor,
   runHubStart,
   runInit,
+  runInvite,
+  runJoin,
+  runBackup,
   runStatus,
 } from './commands.js';
+import { HookInput, findRepoRoot, handleHook, installGuard } from './guard.js';
+import { syncOnce } from './watch.js';
 
 const program = new Command();
 
@@ -63,6 +68,83 @@ hubCmd
       dbPath: opts.db,
     });
     console.log(`Synapse Hub running at http://${host}:${port}`);
+  });
+
+program
+  .command('invite <name>')
+  .description('Create a one-time invite for a teammate (admin)')
+  .option('--url <url>', 'Hub address your teammate can reach, e.g. http://192.168.1.20:4747')
+  .action(async (name, opts) => {
+    const res = await runInvite(process.cwd(), name, opts.url);
+    console.log(`Invite for ${res.name} (single use, expires ${res.expiresAt}). Send privately:\n`);
+    console.log(`  ${res.command}`);
+  });
+
+program
+  .command('join <url> <code>')
+  .description('Join a team hub with an invite code')
+  .action(async (url, code) => {
+    const res = await runJoin({ cwd: process.cwd(), url, code });
+    console.log(`Joined ${res.projectId} as ${res.name}. Your key: ${res.credentialsFile}`);
+    console.log('\nAdd this to your MCP client config:\n');
+    console.log(JSON.stringify(res.mcpConfig, null, 2));
+    console.log(`\nDashboard: ${url} (sign in with the agentToken from your key file)`);
+  });
+
+const guardCmd = program.command('guard').description('Warn before editing a file a teammate is working on');
+guardCmd
+  .command('install')
+  .description('Add the guard hooks to Claude Code for this project')
+  .option('--strict', 'Block the edit instead of asking')
+  .action((opts) => {
+    console.log(`Guard installed in ${installGuard(process.cwd(), opts)}. Restart Claude Code.`);
+  });
+guardCmd
+  .command('run')
+  .description('Hook entry point: reads the event from stdin')
+  .option('--strict', 'Block the edit instead of asking')
+  .action(async (opts) => {
+    let raw = '';
+    for await (const chunk of process.stdin) raw += chunk;
+    try {
+      const out = await handleHook(JSON.parse(raw) as HookInput, opts);
+      if (out) console.log(JSON.stringify(out));
+    } catch (err) {
+      // Never stop someone from working because the hub is off.
+      console.error(`synapse guard skipped: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
+program
+  .command('watch')
+  .description('Claim whatever this checkout changed, whichever editor or agent did it')
+  .option('--interval <seconds>', 'How often to look', '10')
+  .action(async (opts) => {
+    const root = findRepoRoot(process.cwd());
+    if (!root) throw new Error('No .synapse.json here. Run "synapse init" or "synapse join" first.');
+    const every = Math.max(3, Number.parseInt(opts.interval, 10) || 10) * 1000;
+    console.log('Watching. Press Ctrl+C to stop.');
+    let last = '';
+    for (;;) {
+      try {
+        const { files, overlaps } = await syncOnce(root);
+        const line = overlaps.length
+          ? `OVERLAP: ${overlaps.join(', ')}`
+          : `${files.length} unmerged file(s), no overlap`;
+        if (line !== last) console.log(line);
+        last = line;
+      } catch (err) {
+        console.error(`Hub not reachable: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, every));
+    }
+  });
+
+program
+  .command('backup [file]')
+  .description('Copy the hub database (run where the hub runs)')
+  .action((file) => {
+    console.log(`Backup written to ${runBackup(process.cwd(), file)}`);
   });
 
 program

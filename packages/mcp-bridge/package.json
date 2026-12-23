@@ -22,6 +22,6 @@
     "@modelcontextprotocol/sdk": "^1.6.1",
     "@synapse-mcp/core": "*",
     "@synapse-mcp/storage-sqlite": "*",
-    "zod": "^3.24.2"
+    "zod": "^4.6.7"
   }
 }

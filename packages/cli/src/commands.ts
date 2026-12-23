@@ -15,7 +15,7 @@ import {
   WorkflowProfile,
 } from '@synapse-mcp/core';
 import { SqliteStorage } from '@synapse-mcp/storage-sqlite';
-import { createHubServer } from '@synapse-mcp/server';
+import { createHubServer, notifierFromEnv } from '@synapse-mcp/server';
 import { IdeAdapter, generateMcpConfigSnippet, writeIdeAdapters } from './adapters.js';
 
 export function synapseHomeDir(): string {
@@ -202,6 +202,7 @@ export async function runHubStart(opts: { cwd: string; host?: string; port?: num
     workflowProfile: cfg.workflowProfile,
     decisionEngine,
     logger: true,
+    notify: notifierFromEnv(),
   });
 
   const url = new URL(cfg.hubUrl);
@@ -209,6 +210,67 @@ export async function runHubStart(opts: { cwd: string; host?: string; port?: num
   const port = opts.port ?? (url.port ? Number.parseInt(url.port, 10) : 4747);
   await app.listen({ host, port });
   return { app, storage, host, port };
+}
+
+export async function runInvite(cwd: string, name: string, publicUrl?: string) {
+  const cfg = loadSynapseConfig(cwd);
+  const res = await hubFetch<{ code: string; expiresAt: string; name: string }>(
+    cfg,
+    resolveToken(cfg.projectId, 'admin'),
+    'POST',
+    '/api/v1/invites',
+    { name },
+  );
+  const url = (publicUrl ?? cfg.hubUrl).replace(/\/+$/, '');
+  return { ...res, command: `synapse join ${url} ${res.code}` };
+}
+
+/** Redeems an invite on a teammate's machine and writes config, rules and their personal key. */
+export async function runJoin(opts: { cwd: string; url: string; code: string; adapters?: IdeAdapter[] }) {
+  const res = await fetch(`${opts.url.replace(/\/+$/, '')}/api/v1/join`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code: opts.code }),
+  });
+  const data = (await res.json()) as {
+    message?: string;
+    projectId: string;
+    token: string;
+    member: { name: string };
+    workflowProfile: WorkflowProfile;
+    privacyMode: PrivacyMode;
+  };
+  if (!res.ok) throw new Error(`Join failed (${res.status}): ${data.message ?? 'unknown error'}`);
+
+  // Never overwrite a human admin token that already lives on this machine.
+  if (loadCredentials(data.projectId)?.adminToken) {
+    throw new Error('This machine already holds the admin key for this project. Join from a teammate\'s machine.');
+  }
+  const result = runInit({
+    cwd: opts.cwd,
+    projectId: data.projectId,
+    hubUrl: opts.url,
+    agentToken: data.token,
+    workflowProfile: data.workflowProfile,
+    privacyMode: data.privacyMode,
+    adapters: opts.adapters,
+  });
+  return { ...result, name: data.member.name, projectId: data.projectId };
+}
+
+/** Writes a consistent copy of the hub database, safe to run while the hub is up. */
+export function runBackup(cwd: string, file?: string): string {
+  const db = path.join(cwd, '.synapse', 'hub.db');
+  if (!fs.existsSync(db)) throw new Error(`No hub database at ${db}. Run this where the hub runs.`);
+  const target = path.resolve(cwd, file ?? `.synapse/backup-${new Date().toISOString().replace(/[:.]/g, '-')}.db`);
+  if (fs.existsSync(target)) throw new Error(`${target} already exists`);
+  const storage = new SqliteStorage(db);
+  try {
+    storage.backupTo(target);
+  } finally {
+    storage.close();
+  }
+  return target;
 }
 
 export async function runStatus(cwd: string): Promise<PulseData> {

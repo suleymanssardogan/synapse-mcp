@@ -2,9 +2,13 @@ import Fastify, { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { timingSafeEqual } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { z } from 'zod';
+import { registerDashboard } from './dashboard.js';
+import { buildOverview } from './overview.js';
+import { Notify } from './notify.js';
 import {
   ActorRole,
   AgentHandoff,
+  ClaimWipResult,
   CascadeDecisionEngine,
   DecisionEnginePort,
   GraphNodeKindSchema,
@@ -14,6 +18,7 @@ import {
   PrivacyMode,
   StoragePort,
   SynapseError,
+  TeamMember,
   WorkflowProfile,
   WorkflowProfileSchema,
 } from '@synapse-mcp/core';
@@ -30,6 +35,8 @@ export interface HubServerOptions {
   /** Optional 4-layer decision engine (defaults to deterministic RuleBasedDecisionEngine). */
   decisionEngine?: DecisionEnginePort;
   logger?: boolean;
+  /** Called with a short human message on overlaps and new approval requests. */
+  notify?: Notify;
 }
 
 const WEAK_TOKENS = new Set([
@@ -175,7 +182,7 @@ const JsonRpcRequestBody = z.object({
   jsonrpc: z.literal('2.0'),
   id: z.union([z.string(), z.number(), z.null()]).optional(),
   method: z.string().min(1),
-  params: z.record(z.unknown()).optional(),
+  params: z.record(z.string(), z.unknown()).optional(),
 });
 
 const A2AMessageSendParams = z.object({
@@ -251,6 +258,30 @@ function toA2ATask(handoff: AgentHandoff) {
 
 interface AuthedRequest extends FastifyRequest {
   actorRole?: ActorRole;
+  /** Set when the caller used a personal member key: identity comes from the key, not the body. */
+  member?: TeamMember;
+}
+
+const InviteBody = z.object({
+  name: z.string().regex(/^[\p{L}\p{N}._-]{1,40}$/u, 'Use letters, digits, dot, dash or underscore'),
+  ttlSeconds: z.number().int().min(60).max(604800).optional(),
+});
+const JoinBody = z.object({ code: z.string().min(16).max(128) });
+
+function forbidden(reply: FastifyReply, message: string) {
+  return reply.status(403).send({ error: 'FORBIDDEN', message });
+}
+
+/** Overwrite self-declared identity fields so a member cannot act in a teammate's name. */
+function bindIdentity<T>(req: AuthedRequest, body: T): T {
+  const name = req.member?.name;
+  if (!name) return body;
+  const out = { ...body } as Record<string, unknown>;
+  for (const key of ['memberId', 'fromMemberId']) if (key in out) out[key] = name;
+  for (const key of ['proposedBy', 'authorId']) {
+    if (typeof out[key] === 'string') out[key] = `${name}/${String(out[key]).split('/').pop()}`;
+  }
+  return out as T;
 }
 
 export function createHubServer(options: HubServerOptions): FastifyInstance {
@@ -269,6 +300,27 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
   const events = new EventEmitter();
   events.setMaxListeners(100);
 
+  // Tell people once per overlap, not on every re-claim.
+  const announced = new Set<string>();
+  events.on('event', (evt: { type: string; data: unknown }) => {
+    if (!options.notify) return;
+    if (evt.type === 'wip.conflict') {
+      const { claim, conflicts } = evt.data as ClaimWipResult;
+      for (const c of conflicts.filter((c) => c.memberId !== claim.memberId)) {
+        const key = `${c.file}|${[c.memberId, claim.memberId].sort().join()}`;
+        if (announced.has(key)) continue;
+        announced.add(key);
+        options.notify(`Synapse: ${claim.memberId} and ${c.memberId} are both editing ${c.file}`);
+      }
+    }
+    if (evt.type === 'contract.proposed' || evt.type === 'decision.proposed') {
+      const item = evt.data as { status: string; name?: string; title?: string; proposedBy: string };
+      if (item.status === 'pending_approval') {
+        options.notify(`Synapse: "${item.name ?? item.title}" from ${item.proposedBy} is waiting for review`);
+      }
+    }
+  });
+
   const app = Fastify({ logger: options.logger ?? false });
 
   app.setErrorHandler((err, _req, reply) => {
@@ -283,7 +335,7 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
       return reply.status(400).send({
         error: 'VALIDATION_ERROR',
         message: 'Invalid request payload',
-        details: err.flatten(),
+        details: z.flattenError(err),
       });
     }
     return reply.status(500).send({
@@ -371,6 +423,12 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
       req.actorRole = 'agent';
       return;
     }
+    const member = storage.findMemberByToken(projectId, candidate);
+    if (member) {
+      req.actorRole = 'agent';
+      req.member = member;
+      return;
+    }
     return reply.status(401).send({ error: 'UNAUTHORIZED', message: 'Invalid or missing Bearer token' });
   };
 
@@ -382,6 +440,16 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
       });
     }
   };
+
+  // Public: the one-time invite code is the credential.
+  app.post('/api/v1/join', async (req) => {
+    const { code } = JoinBody.parse(req.body);
+    const { member, token } = storage.redeemInvite(projectId, code);
+    events.emit('event', { type: 'member.joined', data: member });
+    return { projectId, member, token, workflowProfile, privacyMode: privacy.getMode() };
+  });
+
+  registerDashboard(app);
 
   // Standard A2A JSON-RPC 2.0 endpoint
   app.post('/a2a', { preHandler: authenticate }, async (req: AuthedRequest, reply) => {
@@ -401,7 +469,7 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
         return {
           jsonrpc: '2.0',
           id,
-          error: { code: -32602, message: 'Invalid params for message/send', data: p.error.flatten() },
+          error: { code: -32602, message: 'Invalid params for message/send', data: z.flattenError(p.error) },
         };
       }
       const text = p.data.message.parts
@@ -414,7 +482,7 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
         projectId,
         storyRef: meta.storyRef,
         fromAgent: meta.fromAgent ?? 'external-a2a',
-        fromMemberId: meta.fromMemberId ?? 'external-a2a',
+        fromMemberId: req.member?.name ?? meta.fromMemberId ?? 'external-a2a',
         toRole: meta.toRole ?? 'developer',
         toAgentId: meta.toAgentId,
         title: meta.title ?? (text.slice(0, 80) || 'A2A Task'),
@@ -458,18 +526,63 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
     api.addHook('preHandler', authenticate);
 
     // ---- Sessions ----
-    api.post('/sessions/register', async (req) => {
-      const body = RegisterSessionBody.parse(req.body);
+    const ownsSession = (req: AuthedRequest, sessionId: string) => {
+      const owner = storage.getSessionOwner(projectId, sessionId);
+      return !req.member || !owner || owner === req.member.name;
+    };
+
+    api.post('/sessions/register', async (req: AuthedRequest, reply) => {
+      const body = bindIdentity(req, RegisterSessionBody.parse(req.body));
+      if (!ownsSession(req, body.sessionId)) return forbidden(reply, 'Session belongs to another member');
       const session = storage.registerSession({ ...body, projectId });
       events.emit('event', { type: 'session.registered', data: session });
       return session;
     });
 
-    api.post('/sessions/:sessionId/heartbeat', async (req) => {
+    api.post('/sessions/:sessionId/heartbeat', async (req: AuthedRequest, reply) => {
       const { sessionId } = req.params as { sessionId: string };
+      if (!ownsSession(req, sessionId)) return forbidden(reply, 'Session belongs to another member');
       const body = HeartbeatBody.parse(req.body ?? {});
       return storage.heartbeatSession(projectId, sessionId, body.lastSeenSeq, body.ttlSeconds);
     });
+
+    // ---- Team ----
+    api.get('/me', async (req: AuthedRequest) => ({
+      projectId,
+      role: req.actorRole,
+      name: req.member?.name ?? (req.actorRole === 'admin' ? 'admin' : 'shared agent'),
+    }));
+
+    api.get('/overview', async () => buildOverview(storage, projectId, workflowProfile));
+
+    api.post('/invites', { preHandler: requireAdmin }, async (req) => {
+      const body = InviteBody.parse(req.body);
+      return { ...storage.createInvite(projectId, body.name, body.ttlSeconds), name: body.name };
+    });
+
+    api.delete('/members/:id', { preHandler: requireAdmin }, async (req, reply) => {
+      const { id } = req.params as { id: string };
+      if (!storage.revokeMember(projectId, id)) {
+        return reply.status(404).send({ error: 'NOT_FOUND', message: 'Member not found' });
+      }
+      events.emit('event', { type: 'member.revoked', data: { id } });
+      return { ok: true };
+    });
+
+    // ---- Insights ----
+    api.post('/warnings', async (req) => {
+      const WarningBody = z.object({
+        memberId: z.string().min(1).max(128),
+        file: z.string().min(1).max(500),
+        holders: z.array(z.string().min(1).max(128)).min(1).max(20),
+      });
+      const body = bindIdentity(req as AuthedRequest, WarningBody.parse(req.body));
+      storage.recordWarning(projectId, body.memberId, body.file, body.holders);
+      events.emit('event', { type: 'guard.warned', data: body });
+      return { ok: true };
+    });
+
+    api.get('/audit/export', { preHandler: requireAdmin }, async () => storage.exportAudit(projectId));
 
     // ---- Pulse & Search ----
     api.get('/pulse', async (req) => {
@@ -499,8 +612,9 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
     });
 
     // ---- WIP Claims ----
-    api.post('/wip', async (req) => {
-      const body = ClaimWipBody.parse(req.body);
+    api.post('/wip', async (req: AuthedRequest, reply) => {
+      const body = bindIdentity(req, ClaimWipBody.parse(req.body));
+      if (!ownsSession(req, body.sessionId)) return forbidden(reply, 'Session belongs to another member');
       const result = storage.claimWip({
         ...body,
         projectId,
@@ -525,10 +639,14 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
           message: 'Only admin token may force-release another session WIP claim',
         });
       }
+      const owner = storage.getWipOwner(projectId, id);
+      if (req.member && owner && owner !== req.member.name) {
+        return forbidden(reply, 'WIP claim belongs to another member');
+      }
       const released = storage.releaseWip({
         projectId,
         claimId: id,
-        actorId: q.actorId ?? 'unknown',
+        actorId: req.member?.name ?? q.actorId ?? 'unknown',
         sessionId: q.sessionId,
         force,
       });
@@ -538,7 +656,7 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
 
     // ---- Decisions ----
     api.post('/decisions', async (req) => {
-      const body = ProposeDecisionBody.parse(req.body);
+      const body = bindIdentity(req as AuthedRequest, ProposeDecisionBody.parse(req.body));
       const record = storage.proposeDecision({
         ...body,
         projectId,
@@ -553,7 +671,7 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
 
     // ---- Contracts (with 4-layer Decision Cascade risk gating) ----
     api.post('/contracts', async (req) => {
-      const body = ProposeContractBody.parse(req.body);
+      const body = bindIdentity(req as AuthedRequest, ProposeContractBody.parse(req.body));
       const sanitizedSchema = privacy.sanitizeStructured(body.schema);
       const existingActive = storage
         .getPulse(projectId)
@@ -589,7 +707,7 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
       const DecideBody = z.object({
         actionKind: z.enum(['contract_risk', 'context_relevance', 'prompt_safety', 'dod_check']),
         question: z.string().min(1).max(500),
-        context: z.record(z.unknown()).default({}),
+        context: z.record(z.string(), z.unknown()).default({}),
         choices: z.array(z.string().min(1)).min(1).max(16),
       });
       const body = DecideBody.parse(req.body);
@@ -598,7 +716,7 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
 
     // ---- Handoffs ----
     api.post('/handoffs', async (req) => {
-      const body = CreateHandoffBody.parse(req.body);
+      const body = bindIdentity(req as AuthedRequest, CreateHandoffBody.parse(req.body));
       const record = storage.createHandoff({
         ...body,
         projectId,
@@ -616,6 +734,7 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
       const actorType = req.actorRole === 'admin' ? 'human' : 'agent';
       const updated = storage.updateHandoff({
         ...body,
+        actorId: req.member ? `${req.member.name}/${body.actorId.split('/').pop()}` : body.actorId,
         actorType,
         projectId,
         handoffId: id,
@@ -627,7 +746,7 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
 
     // ---- Lessons ----
     api.post('/lessons', async (req) => {
-      const body = ShareLessonBody.parse(req.body);
+      const body = bindIdentity(req as AuthedRequest, ShareLessonBody.parse(req.body));
       const record = storage.shareLesson({
         ...body,
         projectId,
@@ -701,7 +820,7 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
 
     // ---- Convenience REST A2A Task Endpoints ----
     api.post('/a2a/tasks/send', async (req) => {
-      const body = A2ARestTaskSendBody.parse(req.body);
+      const body = bindIdentity(req as AuthedRequest, A2ARestTaskSendBody.parse(req.body));
       const handoff = storage.createHandoff({
         projectId,
         storyRef: body.storyRef,

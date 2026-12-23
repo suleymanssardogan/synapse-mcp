@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Synapse</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<form id="gate" class="gate" hidden>
+  <div class="mark" aria-hidden="true"></div>
+  <h1>Welcome to Synapse</h1>
+  <p class="soft">Paste your key from <code>~/.synapse/credentials</code>. The admin key can also approve changes and invite people.</p>
+  <label for="token" class="sr">Key</label>
+  <input id="token" type="password" autocomplete="off" placeholder="Your key" required>
+  <button class="primary">Continue</button>
+  <p id="gate-error" class="error" role="alert"></p>
+</form>
+
+<div id="app" hidden>
+  <header>
+    <div class="brand"><span class="mark" aria-hidden="true"></span><span id="project"></span></div>
+    <nav id="tabs" role="tablist">
+      <span id="pill" aria-hidden="true"></span>
+      <button role="tab" data-view="now">Now</button>
+      <button role="tab" data-view="review">Review <b id="n-review"></b></button>
+      <button role="tab" data-view="tasks">Handoffs</button>
+      <button role="tab" data-view="memory">Memory</button>
+    </nav>
+    <div class="me">
+      <span id="link" class="lamp" title="Connection">connecting</span>
+      <button id="team-btn" class="chip" hidden>Invite</button>
+      <button id="leave" class="chip">Sign out</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="view-now" data-panel="now">
+      <div class="hero">
+        <h1 id="headline"></h1>
+        <p id="subline" class="soft"></p>
+      </div>
+      <div id="conflicts"></div>
+      <div id="people" class="people"></div>
+      <p id="stats" class="stats soft"></p>
+      <h2>Recent activity</h2>
+      <ol id="log"></ol>
+      <button id="export" class="chip" hidden>Download full history</button>
+    </section>
+
+    <section data-panel="review" hidden>
+      <div class="hero"><h1>Review</h1><p class="soft">Agents propose. A person decides.</p></div>
+      <div id="approvals"></div>
+    </section>
+
+    <section data-panel="tasks" hidden>
+      <div class="hero"><h1>Handoffs</h1><p class="soft">Work one agent passed to another.</p></div>
+      <div id="board" class="board"></div>
+    </section>
+
+    <section data-panel="memory" hidden>
+      <div class="hero"><h1>Memory</h1><p class="soft">What the team decided and learned.</p></div>
+      <input id="search" type="search" placeholder="Search decisions, contracts, lessons" aria-label="Search team memory">
+      <div id="memory"></div>
+    </section>
+  </main>
+</div>
+
+<div id="toasts" role="status"></div>
+
+<dialog id="sheet" aria-labelledby="sheet-title">
+  <h2 id="sheet-title"></h2>
+  <div id="impact"></div>
+  <button class="chip" data-close>Close</button>
+</dialog>
+
+<dialog id="team" aria-labelledby="team-title">
+  <h2 id="team-title">Your team</h2>
+  <ul id="members"></ul>
+  <form id="invite">
+    <label for="invite-name" class="sr">Teammate name</label>
+    <input id="invite-name" required maxlength="40" placeholder="Teammate name">
+    <button class="primary">Create invite</button>
+  </form>
+  <p id="invite-out" class="invite-out"></p>
+  <button class="chip" data-close>Close</button>
+</dialog>
+<script src="/app.js"></script>
+</body>
+</html>
