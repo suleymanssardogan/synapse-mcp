@@ -20,6 +20,6 @@
     "@synapse-mcp/core": "*",
     "@synapse-mcp/storage-sqlite": "*",
     "fastify": "^5.2.1",
-    "zod": "^3.24.2"
+    "zod": "^4.6.7"
   }
 }

@@ -32,6 +32,7 @@ RUN npm ci --omit=dev
 COPY --from=builder /app/packages/core/dist packages/core/dist
 COPY --from=builder /app/packages/storage-sqlite/dist packages/storage-sqlite/dist
 COPY --from=builder /app/packages/server/dist packages/server/dist
+COPY packages/server/public packages/server/public
 
 ENV SYNAPSE_HOST=0.0.0.0
 ENV SYNAPSE_PORT=4747

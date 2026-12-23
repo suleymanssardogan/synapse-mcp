@@ -80,6 +80,8 @@ export function writeIdeAdapters(
 
 function resolveBridgeBinPath(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
+  const bundled = path.join(here, 'mcp-bridge.js');
+  if (fs.existsSync(bundled)) return bundled;
   // Works from both packages/cli/src (vitest) and packages/cli/dist (compiled CLI)
   const monorepoRoot = path.resolve(here, '..', '..', '..');
   return path.join(monorepoRoot, 'packages', 'mcp-bridge', 'dist', 'bin.js');

@@ -180,7 +180,39 @@ export interface GraphPort {
   findGraphNodeByRef(projectId: string, kind: GraphNodeKind, refId: string): GraphNode | undefined;
 }
 
-export interface StoragePort extends GraphPort {
+export interface TeamMember {
+  id: string;
+  name: string;
+  createdAt: string;
+}
+
+export interface TeamPort {
+  /** One-time invite code for a teammate. The plaintext code is returned only here. */
+  createInvite(projectId: string, name: string, ttlSeconds?: number): { code: string; expiresAt: string };
+  /** Consumes an invite and issues that member's personal agent token (returned only once). */
+  redeemInvite(projectId: string, code: string): { member: TeamMember; token: string };
+  findMemberByToken(projectId: string, token: string): TeamMember | undefined;
+  listMembers(projectId: string): TeamMember[];
+  revokeMember(projectId: string, memberId: string): boolean;
+  getSessionOwner(projectId: string, sessionId: string): string | undefined;
+  getWipOwner(projectId: string, claimId: string): string | undefined;
+}
+
+export interface TeamStats {
+  /** Times the guard stopped an agent before it touched a teammate's file. */
+  warnings: number;
+  decided: number;
+  averageWaitMinutes: number;
+}
+
+export interface InsightPort {
+  recordWarning(projectId: string, memberId: string, file: string, holders: string[]): void;
+  getStats(projectId: string): TeamStats;
+  exportAudit(projectId: string): AuditEvent[];
+  backupTo(file: string): void;
+}
+
+export interface StoragePort extends GraphPort, TeamPort, InsightPort {
   registerSession(input: RegisterSessionInput): AgentSession;
   heartbeatSession(projectId: string, sessionId: string, lastSeenSeq?: number, ttlSeconds?: number): AgentSession;
   listActiveSessions(projectId: string): AgentSession[];

@@ -181,7 +181,30 @@ export const MIGRATION_002_WIP_TTL = `
 ALTER TABLE wip_claims ADD COLUMN ttl_seconds INTEGER NOT NULL DEFAULT 1800;
 `;
 
+// Per-member agent keys and one-time invite codes. Only SHA-256 hashes are stored.
+export const MIGRATION_003_MEMBERS = `
+CREATE TABLE IF NOT EXISTS members (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL,
+  revoked_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_members_active_name
+  ON members(project_id, name) WHERE revoked_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS invites (
+  code_hash TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  used_at TEXT
+);
+`;
+
 export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
   { version: 1, sql: MIGRATION_001_INIT },
   { version: 2, sql: MIGRATION_002_WIP_TTL },
+  { version: 3, sql: MIGRATION_003_MEMBERS },
 ];
