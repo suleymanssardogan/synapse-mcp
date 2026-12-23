@@ -77,7 +77,9 @@ program
   .action(async (name, opts) => {
     const res = await runInvite(process.cwd(), name, opts.url);
     console.log(`Invite for ${res.name} (single use, expires ${res.expiresAt}). Send privately:\n`);
-    console.log(`  ${res.command}`);
+    console.log(`  ${res.command}\n`);
+    console.log('If they cloned synapse-mcp instead of installing the package (use their own path):\n');
+    console.log(`  ${res.cloneCommand}`);
   });
 
 program

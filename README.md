@@ -61,27 +61,30 @@ Try it with sample data first: `npm install && npm run demo`, then open http://1
 **Host (one machine on your network):**
 ```bash
 npm install && npm run build
-# in your project folder; CLI = /path/to/synapse-mcp/packages/cli/dist/bin.js
+CLI=/path/to/synapse-mcp/packages/cli/dist/bin.js   # your own clone
+# then, in your project folder
 node $CLI init --project my-app
 node $CLI hub start --host 0.0.0.0
 node $CLI invite ayse --url http://192.168.1.20:4747   # second terminal, one per teammate
 ```
 
 **Teammate:** clone and build synapse-mcp, then in the project folder run the printed
-`node $CLI join <url> <code>` and add the printed MCP config to the coding agent.
+`node /path/to/synapse-mcp/packages/cli/dist/bin.js join <url> <code>` with the path to your clone,
+and add the printed MCP config to the coding agent. A clone does not provide a `synapse` command;
+the printed `synapse join ...` form is for the single-file install below.
 
 **Guard (Claude Code):** run `node $CLI guard install` in the project folder. Before an edit,
 Claude Code asks you if a teammate holds that file (`--strict` blocks instead). After an edit the
 file is claimed automatically, and claims are released when the session ends. If the hub is
 unreachable the guard stays out of the way. Other coding agents still rely on the MCP tools.
 
-**Watcher (any editor or agent):** `synapse watch` claims every file your checkout changed
+**Watcher (any editor or agent):** `node $CLI watch` claims every file your checkout changed
 that the main branch does not have yet, and releases them once merged.
 
 **Notifications:** set `SYNAPSE_SLACK_WEBHOOK` (a Slack incoming webhook URL), or `SYNAPSE_TELEGRAM_TOKEN` and
-`SYNAPSE_TELEGRAM_CHAT`, before `synapse hub start`.
+`SYNAPSE_TELEGRAM_CHAT`, before `node $CLI hub start`.
 
-**Backup:** `synapse backup` writes a copy of the hub database.
+**Backup:** `node $CLI backup` writes a copy of the hub database.
 
 **Single-file install:** `npm run pack:team` creates `synapse-team-<version>.tgz`. A teammate runs
 `npm install -g ./synapse-team-<version>.tgz` and gets the `synapse` command.

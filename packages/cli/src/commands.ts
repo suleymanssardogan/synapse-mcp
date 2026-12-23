@@ -222,12 +222,33 @@ export async function runInvite(cwd: string, name: string, publicUrl?: string) {
     { name },
   );
   const url = (publicUrl ?? cfg.hubUrl).replace(/\/+$/, '');
-  return { ...res, command: `synapse join ${url} ${res.code}` };
+  const args = `join ${url} ${res.code}`;
+  return {
+    ...res,
+    /** For teammates who installed the pack:team tarball, which provides `synapse`. */
+    command: `synapse ${args}`,
+    /** For teammates who cloned and built the repo, which does not. */
+    cloneCommand: `node /path/to/synapse-mcp/packages/cli/dist/bin.js ${args}`,
+  };
+}
+
+/** Joining must never overwrite a human admin token that already lives on this machine. */
+function assertNotAdminMachine(projectId: string): void {
+  if (loadCredentials(projectId)?.adminToken) {
+    throw new Error('This machine already holds the admin key for this project. Join from a teammate\'s machine.');
+  }
 }
 
 /** Redeems an invite on a teammate's machine and writes config, rules and their personal key. */
 export async function runJoin(opts: { cwd: string; url: string; code: string; adapters?: IdeAdapter[] }) {
-  const res = await fetch(`${opts.url.replace(/\/+$/, '')}/api/v1/join`, {
+  const hubUrl = opts.url.replace(/\/+$/, '');
+
+  // Redeeming spends the single-use code and saves the member, so refuse before that.
+  const health = await fetch(`${hubUrl}/health`);
+  if (!health.ok) throw new Error(`Join failed: ${hubUrl}/health returned HTTP ${health.status}. Your invite code was not used.`);
+  assertNotAdminMachine(((await health.json()) as { projectId: string }).projectId);
+
+  const res = await fetch(`${hubUrl}/api/v1/join`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ code: opts.code }),
@@ -242,10 +263,8 @@ export async function runJoin(opts: { cwd: string; url: string; code: string; ad
   };
   if (!res.ok) throw new Error(`Join failed (${res.status}): ${data.message ?? 'unknown error'}`);
 
-  // Never overwrite a human admin token that already lives on this machine.
-  if (loadCredentials(data.projectId)?.adminToken) {
-    throw new Error('This machine already holds the admin key for this project. Join from a teammate\'s machine.');
-  }
+  // The credentials file is chosen by this answer, so check it too.
+  assertNotAdminMachine(data.projectId);
   const result = runInit({
     cwd: opts.cwd,
     projectId: data.projectId,
