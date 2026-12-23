@@ -13,8 +13,22 @@ import {
   runBackup,
   runStatus,
 } from './commands.js';
-import { HookInput, findRepoRoot, handleHook, installGuard } from './guard.js';
+import { desktopNotify } from './desktop.js';
+import { findRepoRoot, runHook } from './guard.js';
+import { HookInput, HookTool } from './hook-events.js';
+import { TOOLS, SetupResult, parseTools, setupTools } from './tools.js';
+import { askForFile, collectFreed } from './wait.js';
 import { syncOnce } from './watch.js';
+
+function reportSetup(tools: readonly HookTool[], result: SetupResult): void {
+  console.log(`Connected ${tools.join(', ')}. Written: ${result.written.join(', ') || 'nothing'}`);
+  for (const { file, reason } of result.skipped) console.log(`Skipped ${file}: ${reason}. Add Synapse there by hand.`);
+  if (result.tracked.length > 0) {
+    console.log(`Do not commit the changes in ${result.tracked.join(', ')}: they contain paths of this machine.`);
+  }
+  if (tools.includes('codex')) console.log('Codex: run /hooks once and trust the Synapse hooks, or they stay off.');
+  console.log('Restart the tools that are already open.');
+}
 
 const program = new Command();
 
@@ -96,22 +110,29 @@ program
 const guardCmd = program.command('guard').description('Warn before editing a file a teammate is working on');
 guardCmd
   .command('install')
-  .description('Add the guard hooks to Claude Code for this project')
+  .description('Add the guard hooks to the coding tools on this machine for this project')
+  .option('--tools <list>', `Comma-separated: ${TOOLS.join(',')}, or all (default: the ones found here)`)
   .option('--strict', 'Block the edit instead of asking')
   .action((opts) => {
-    console.log(`Guard installed in ${installGuard(process.cwd(), opts)}. Restart Claude Code.`);
+    const tools = parseTools(opts.tools);
+    reportSetup(tools, setupTools(process.cwd(), { tools, strict: opts.strict }));
   });
 guardCmd
   .command('run')
   .description('Hook entry point: reads the event from stdin')
   .option('--strict', 'Block the edit instead of asking')
-  .action(async (opts) => {
+  .option('--tool <name>', 'The tool whose own hook file runs this')
+  .action(async (opts: { strict?: boolean; tool?: HookTool }) => {
     let raw = '';
     for await (const chunk of process.stdin) raw += chunk;
     try {
-      const out = await handleHook(JSON.parse(raw) as HookInput, opts);
-      if (out) console.log(JSON.stringify(out));
+      const { stdout, stderr, exitCode } = await runHook(JSON.parse(raw) as HookInput, opts);
+      if (stdout) console.log(JSON.stringify(stdout));
+      if (stderr) console.error(stderr);
+      if (exitCode) process.exitCode = exitCode;
     } catch (err) {
+      // Cursor treats a missing answer as a failure, so say yes explicitly.
+      if (opts.tool === 'cursor') console.log(JSON.stringify({ permission: 'allow' }));
       // Never stop someone from working because the hub is off.
       console.error(`synapse guard skipped: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -121,12 +142,18 @@ program
   .command('watch')
   .description('Claim whatever this checkout changed, whichever editor or agent did it')
   .option('--interval <seconds>', 'How often to look', '10')
+  .option('--no-desktop', 'Do not show desktop notifications')
   .action(async (opts) => {
     const root = findRepoRoot(process.cwd());
     if (!root) throw new Error('No .synapse.json here. Run "synapse init" or "synapse join" first.');
     const every = Math.max(3, Number.parseInt(opts.interval, 10) || 10) * 1000;
     console.log('Watching. Press Ctrl+C to stop.');
     let last = '';
+    let known = new Set<string>();
+    const tell = (text: string) => {
+      console.log(text);
+      if (opts.desktop) desktopNotify('Synapse', text);
+    };
     for (;;) {
       try {
         const { files, overlaps, nearby } = await syncOnce(root);
@@ -135,10 +162,49 @@ program
           : `${files.length} unmerged file(s), no overlap${nearby.length ? `; other functions in use: ${nearby.join(', ')}` : ''}`;
         if (line !== last) console.log(line);
         last = line;
+        // Editors without hooks have no other way to show an overlap.
+        const fresh = overlaps.filter((o) => !known.has(o));
+        if (fresh.length > 0 && opts.desktop) desktopNotify('Synapse', `Also being edited: ${fresh.join(', ')}`);
+        known = new Set(overlaps);
+        for (const file of await collectFreed(root)) tell(`${file} is free now`);
       } catch (err) {
         console.error(`Hub not reachable: ${err instanceof Error ? err.message : String(err)}`);
       }
       await new Promise((resolve) => setTimeout(resolve, every));
+    }
+  });
+
+program
+  .command('wait <file>')
+  .description('Wait until no teammate holds this file. Works next to any editor or agent')
+  .option('--timeout <minutes>', 'Stop waiting after this long. The team is still told when the file is free')
+  .action(async (file, opts) => {
+    const until = opts.timeout ? Date.now() + Number.parseFloat(opts.timeout) * 60_000 : Infinity;
+    let announced = false;
+    for (;;) {
+      const answer = await askForFile(process.cwd(), file).catch((err: unknown) => {
+        if (!announced) throw err;
+        return undefined; // a short outage should not end a long wait
+      });
+      if (!answer) {
+        await new Promise((resolve) => setTimeout(resolve, 5000));
+        continue;
+      }
+      if (answer.state === 'free') {
+        console.log(`${answer.file} is free.`);
+        return;
+      }
+      if (!announced) {
+        const who = answer.holders.map((h) => `${h.memberId} on ${h.branch}`).join(', ');
+        console.log(`${answer.file} is held by ${who}. Waiting. You can stop with Ctrl+C; the hub still tells the team.`);
+        announced = true;
+      }
+      if (Date.now() >= until) {
+        console.log(`${answer.file} is still held.`);
+        process.exitCode = 1;
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5000));
     }
   });
 

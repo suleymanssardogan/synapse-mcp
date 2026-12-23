@@ -1,4 +1,5 @@
 import {
+  FileWait,
   PulseData,
   StoragePort,
   TeamMember,
@@ -22,6 +23,7 @@ export interface Overview extends PulseData {
   members: TeamMember[];
   stats: TeamStats;
   conflicts: FileConflict[];
+  waits: FileWait[];
   memory: ReturnType<StoragePort['queryContext']>;
 }
 
@@ -60,6 +62,7 @@ export function buildOverview(
     members: storage.listMembers(projectId),
     stats: storage.getStats(projectId),
     conflicts,
+    waits: storage.listWaits(projectId),
     memory: storage.queryContext(projectId, '', 30),
   };
 }

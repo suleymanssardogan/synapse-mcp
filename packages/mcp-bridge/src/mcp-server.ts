@@ -78,6 +78,15 @@ export function createSynapseMcpServer(bridge: BridgeService): McpServer {
   );
 
   server.tool(
+    'wait_for_file',
+    'Ask for a file a teammate holds. Returns "free", or "waiting" with the holders; then the team is notified when it is free. Work on something else meanwhile and call again later instead of polling.',
+    {
+      file: z.string().min(1).max(500),
+    },
+    async (args) => jsonResult(await bridge.waitForFile(args.file)),
+  );
+
+  server.tool(
     'propose_decision',
     'Propose an Architecture Decision Record (ADR). Subject to HITL approval depending on workflowProfile.',
     {

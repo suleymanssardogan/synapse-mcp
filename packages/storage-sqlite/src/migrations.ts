@@ -208,9 +208,31 @@ export const MIGRATION_004_WIP_SYMBOLS = `
 ALTER TABLE wip_claims ADD COLUMN symbols_json TEXT;
 `;
 
+// Who is waiting for which file, and small values the hub keeps across restarts.
+export const MIGRATION_005_WAITS = `
+CREATE TABLE IF NOT EXISTS file_waits (
+  project_id TEXT NOT NULL,
+  file TEXT NOT NULL,
+  member_id TEXT NOT NULL,
+  symbols_json TEXT,
+  created_at TEXT NOT NULL,
+  freed_at TEXT,
+  notified_at TEXT,
+  PRIMARY KEY (project_id, file, member_id)
+);
+
+CREATE TABLE IF NOT EXISTS hub_state (
+  project_id TEXT NOT NULL,
+  key TEXT NOT NULL,
+  value TEXT NOT NULL,
+  PRIMARY KEY (project_id, key)
+);
+`;
+
 export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
   { version: 1, sql: MIGRATION_001_INIT },
   { version: 2, sql: MIGRATION_002_WIP_TTL },
   { version: 3, sql: MIGRATION_003_MEMBERS },
   { version: 4, sql: MIGRATION_004_WIP_SYMBOLS },
+  { version: 5, sql: MIGRATION_005_WAITS },
 ];

@@ -285,6 +285,15 @@ export class BridgeService {
     return released;
   }
 
+  /** Says whether a file is free. If not, the hub remembers to tell this person when it is. */
+  async waitForFile(file: string): Promise<{ file: string; state: 'free' | 'waiting'; holders: unknown[] }> {
+    this.breaker.checkAndRecord(`${this.getSessionId()}:wait_for_file`);
+    return this.client.request('POST', '/api/v1/waits', {
+      memberId: this.options.memberId,
+      file: normalizeRepoPath(file),
+    });
+  }
+
   async proposeDecision(params: {
     title: string;
     context: string;

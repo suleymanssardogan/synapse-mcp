@@ -154,6 +154,7 @@ function remaining(iso) {
 
 // Announce a collision once, when it first appears.
 let known;
+let knownFree;
 function announce() {
   const now = new Set(data.conflicts.map((c) => `${c.file}|${c.members.join()}`));
   if (known) {
@@ -164,6 +165,16 @@ function announce() {
     }
   }
   known = now;
+
+  const freed = new Set(data.waits.filter((w) => w.notifiedAt).map((w) => `${w.file}|${w.memberId}`));
+  if (knownFree) {
+    for (const w of data.waits.filter((w) => w.notifiedAt && !knownFree.has(`${w.file}|${w.memberId}`))) {
+      const toast = el('div', { class: 'toast' }, `${base(w.file)} is free for ${label(w.memberId)}`);
+      $('toasts').append(toast);
+      setTimeout(() => toast.remove(), 6000);
+    }
+  }
+  knownFree = freed;
 }
 
 function renderNow(hot) {
@@ -190,7 +201,9 @@ function renderNow(hot) {
       ...byBranch(wips).map((w) => el('div', { class: 'work' },
         el('div', {}, w.intent),
         el('div', { class: 'files' }, ...w.files.map((f) => fileChip(f, hot.has(f), w.symbols?.[f]))),
-        el('small', { class: 'soft' }, `${w.branch}, ${remaining(w.expiresAt)}`))));
+        el('small', { class: 'soft' }, `${w.branch}, ${remaining(w.expiresAt)}`))),
+      ...data.waits.filter((w) => w.memberId === name).map((w) =>
+        el('small', { class: 'soft', title: w.file }, w.notifiedAt ? `${base(w.file)} is free now` : `Waiting for ${base(w.file)}`)));
   }), 'Nobody has joined yet. Use Invite to add a teammate.');
 
   const { warnings, decided, averageWaitMinutes } = data.stats;

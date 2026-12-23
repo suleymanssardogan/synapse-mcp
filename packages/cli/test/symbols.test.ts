@@ -5,7 +5,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { SqliteStorage } from '@synapse-mcp/storage-sqlite';
 import { createHubServer } from '@synapse-mcp/server';
-import { handleHook, runJoin, symbolsAt, symbolsBetween, syncOnce } from '@synapse-mcp/cli';
+import { runHook, runJoin, symbolsAt, symbolsBetween, syncOnce } from '@synapse-mcp/cli';
 
 const ADMIN = 'admin-token-0123456789abcdef';
 const AGENT = 'agent-token-0123456789abcdef';
@@ -106,12 +106,13 @@ describe('cli: conflicts per function', () => {
     home();
     await runJoin({ cwd, url, code: storage.createInvite('f', name).code, adapters: [] });
 
-    const hook = (event: string, from: string, to: string, strict = false) => {
+    const hook = async (event: string, from: string, to: string, strict = false) => {
       home();
-      return handleHook(
+      const answer = await runHook(
         { hook_event_name: event, session_id: name, cwd, tool_input: { file_path: file, old_string: from, new_string: to } },
         { strict },
       );
+      return answer.stdout;
     };
     return {
       plan: async (from: string, to: string, strict = false) =>
