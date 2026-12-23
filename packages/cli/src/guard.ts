@@ -104,7 +104,10 @@ export async function handleHook(input: HookInput, opts: GuardOptions = {}): Pro
   }
 
   if (event === 'PostToolUse') {
-    if (pulse.activeWips.some((w) => w.sessionId === sessionId && w.files.includes(file))) return undefined;
+    const mine = pulse.activeWips.filter((w) => w.sessionId === sessionId);
+    // A heartbeat renews all of this session's claims, so they do not lapse during a long session.
+    if (mine.length > 0) await hub.call('POST', `/sessions/${encodeURIComponent(sessionId)}/heartbeat`, {});
+    if (mine.some((w) => w.files.includes(file))) return undefined;
     const identity = { sessionId, memberId: hub.member, agentId: hub.agentId };
     await hub.call('POST', '/sessions/register', { ...identity, role: 'developer' });
     const branch = currentBranch(root);

@@ -59,6 +59,25 @@ describe('cli guard: hooks that warn, claim and release', () => {
     expect(await ahmet('PreToolUse', 'src/a.ts')).toBeUndefined();
   });
 
+  it('keeps every claim of the session alive while edits continue', async () => {
+    const mert = await teammate('mert');
+    const expiry = (file: string) =>
+      Date.parse(storage.getPulse('g').activeWips.find((w) => w.files.includes(file))!.expiresAt);
+    const wait = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+    await mert('PostToolUse', 'a.ts');
+    const first = expiry('a.ts');
+    await wait();
+    await mert('PostToolUse', 'a.ts');
+    const second = expiry('a.ts');
+    expect(second).toBeGreaterThan(first);
+
+    await wait();
+    await mert('PostToolUse', 'b.ts');
+    expect(expiry('a.ts')).toBeGreaterThan(second);
+    expect(storage.getPulse('g').activeWips).toHaveLength(2);
+  });
+
   it('ignores files outside the project', async () => {
     const mert = await teammate('mert');
     await mert('PostToolUse', '../outside.ts');
