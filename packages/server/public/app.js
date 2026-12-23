@@ -365,7 +365,9 @@ $('invite').addEventListener('submit', async (e) => {
     const res = await api('/invites', { method: 'POST', body: JSON.stringify({ name: $('invite-name').value.trim() }) });
     const local = ['127.0.0.1', 'localhost'].includes(location.hostname);
     const url = local ? 'http://<your-network-ip>:' + location.port : location.origin;
-    $('invite-out').textContent = `synapse join ${url} ${res.code}`;
+    const join = `synapse join ${url} ${res.code}`;
+    const offersPackage = await fetch('/synapse.tgz', { method: 'HEAD' }).then((r) => r.ok, () => false);
+    $('invite-out').textContent = offersPackage ? `npm install -g ${url}/synapse.tgz && ${join}` : join;
   } catch (err) {
     $('invite-out').textContent = err.message;
   }

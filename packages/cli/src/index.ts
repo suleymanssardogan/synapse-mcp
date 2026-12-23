@@ -3,6 +3,8 @@ export * from './commands.js';
 export * from './desktop.js';
 export * from './guard.js';
 export * from './hook-events.js';
+export * from './package.js';
+export * from './pr-comment.js';
 export * from './symbols.js';
 export * from './tools.js';
 export * from './wait.js';

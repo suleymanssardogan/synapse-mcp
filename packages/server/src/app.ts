@@ -1,9 +1,11 @@
 import Fastify, { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { timingSafeEqual } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { z } from 'zod';
 import { registerDashboard } from './dashboard.js';
 import { buildOverview } from './overview.js';
+import { buildSummary, dueSummary } from './summary.js';
 import { Notify, describeFreed } from './notify.js';
 import {
   ActorRole,
@@ -43,6 +45,10 @@ export interface HubServerOptions {
   sweepMs?: number;
   /** How long a file must stay free before the people waiting for it are told. */
   freeGraceMs?: number;
+  /** Local time such as "18:00" for a daily summary through `notify`. */
+  dailySummaryAt?: string;
+  /** Provides the package teammates install, built on first use. */
+  teamPackage?: () => Promise<string>;
 }
 
 const WEAK_TOKENS = new Set([
@@ -345,8 +351,12 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
         events.emit('event', { type: 'file.free', data: freed });
         options.notify?.(describeFreed(freed));
       }
+      if (options.notify && options.dailySummaryAt) {
+        const summary = dueSummary(storage, projectId, options.dailySummaryAt);
+        if (summary) options.notify(summary);
+      }
     } catch (err) {
-      app.log.error(err, 'Checking for freed files failed');
+      app.log.error(err, 'The regular check failed');
     }
   }, options.sweepMs ?? 15_000);
   sweep.unref();
@@ -479,6 +489,21 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
     const { member, token } = storage.redeemInvite(projectId, code);
     events.emit('event', { type: 'member.joined', data: member });
     return { projectId, member, token, workflowProfile, privacyMode: privacy.getMode() };
+  });
+
+  // Public like the dashboard files: the package is the open source code and holds no keys.
+  let packed: Promise<string> | undefined;
+  app.get('/synapse.tgz', async (req, reply) => {
+    if (!options.teamPackage) return reply.status(404).send({ error: 'NOT_FOUND', message: 'This hub offers no package' });
+    packed ??= options.teamPackage();
+    try {
+      const file = await packed;
+      return await reply.header('cache-control', 'no-store').type('application/gzip').send(createReadStream(file));
+    } catch (err) {
+      packed = undefined;
+      req.log.error(err, 'Building the team package failed');
+      return reply.status(503).send({ error: 'UNAVAILABLE', message: 'The package could not be built. See the hub log.' });
+    }
   });
 
   registerDashboard(app);
@@ -647,6 +672,8 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
       const { memberId, file } = bindIdentity(req, WaitBody.parse(req.query));
       return { removed: storage.removeWait(projectId, memberId, file) };
     });
+
+    api.get('/summary', async () => ({ text: buildSummary(storage, projectId) ?? 'Nothing happened in the last 24 hours.' }));
 
     api.get('/audit/export', { preHandler: requireAdmin }, async () => storage.exportAudit(projectId));
 

@@ -12,10 +12,12 @@ import {
   runJoin,
   runBackup,
   runStatus,
+  runSummary,
 } from './commands.js';
 import { desktopNotify } from './desktop.js';
 import { findRepoRoot, runHook } from './guard.js';
 import { HookInput, HookTool } from './hook-events.js';
+import { installPrComment } from './pr-comment.js';
 import { TOOLS, SetupResult, parseTools, setupTools } from './tools.js';
 import { askForFile, collectFreed } from './wait.js';
 import { syncOnce } from './watch.js';
@@ -91,7 +93,8 @@ program
   .action(async (name, opts) => {
     const res = await runInvite(process.cwd(), name, opts.url);
     console.log(`Invite for ${res.name} (single use, expires ${res.expiresAt}). Send privately:\n`);
-    console.log(`  ${res.command}\n`);
+    console.log(`  ${res.installCommand ?? res.command}\n`);
+    if (res.installCommand) console.log('In Windows PowerShell 5, use ; instead of &&.\n');
     console.log('If they cloned synapse-mcp instead of installing the package (use their own path):\n');
     console.log(`  ${res.cloneCommand}`);
   });
@@ -99,12 +102,29 @@ program
 program
   .command('join <url> <code>')
   .description('Join a team hub with an invite code')
-  .action(async (url, code) => {
+  .option('--tools <list>', `Coding tools to connect: ${TOOLS.join(',')}, or all (default: the ones found here)`)
+  .option('--no-setup', 'Do not connect any coding tool')
+  .action(async (url, code, opts) => {
+    // Check the names first: joining spends the invite.
+    const tools = opts.setup ? parseTools(opts.tools) : [];
     const res = await runJoin({ cwd: process.cwd(), url, code });
     console.log(`Joined ${res.projectId} as ${res.name}. Your key: ${res.credentialsFile}`);
-    console.log('\nAdd this to your MCP client config:\n');
+    if (tools.length > 0) reportSetup(tools, setupTools(process.cwd(), { tools, servers: true }));
+    console.log('\nFor any other MCP client, add this to its config:\n');
     console.log(JSON.stringify(res.mcpConfig, null, 2));
     console.log(`\nDashboard: ${url} (sign in with the agentToken from your key file)`);
+  });
+
+program
+  .command('setup')
+  .description('Connect the coding tools on this machine to the hub: guard hooks and MCP server')
+  .option('--tools <list>', `Comma-separated: ${TOOLS.join(',')}, or all (default: the ones found here)`)
+  .option('--strict', 'Block edits of held files instead of asking')
+  .action((opts) => {
+    const root = findRepoRoot(process.cwd());
+    if (!root) throw new Error('No .synapse.json here. Run "synapse init" or "synapse join" first.');
+    const tools = parseTools(opts.tools);
+    reportSetup(tools, setupTools(root, { tools, strict: opts.strict, servers: true }));
   });
 
 const guardCmd = program.command('guard').description('Warn before editing a file a teammate is working on');
@@ -175,6 +195,15 @@ program
   });
 
 program
+  .command('pr-comment')
+  .description('Comment on pull requests when another branch changes the same files')
+  .command('install')
+  .description('Add the GitHub workflow to this repository')
+  .action(() => {
+    console.log(`Written: ${installPrComment(process.cwd()).join(', ')}. Commit both files to turn it on.`);
+  });
+
+program
   .command('wait <file>')
   .description('Wait until no teammate holds this file. Works next to any editor or agent')
   .option('--timeout <minutes>', 'Stop waiting after this long. The team is still told when the file is free')
@@ -214,6 +243,11 @@ program
   .action((file) => {
     console.log(`Backup written to ${runBackup(process.cwd(), file)}`);
   });
+
+program
+  .command('summary')
+  .description('Show what the team did in the last 24 hours')
+  .action(async () => console.log(await runSummary(process.cwd())));
 
 program
   .command('status')
