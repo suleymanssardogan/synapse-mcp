@@ -113,6 +113,8 @@ export const WipClaimSchema = z.object({
   storyRef: z.string().max(64).optional(),
   branch: z.string().min(1).max(128),
   files: z.array(z.string().min(1)).min(1),
+  /** Functions touched per file. Files without an entry are claimed as a whole. */
+  symbols: z.record(z.string(), z.array(z.string())).optional(),
   intent: z.string().min(1).max(500),
   status: WipStatusSchema,
   version: z.number().int().positive(),
@@ -124,6 +126,8 @@ export type WipClaim = z.infer<typeof WipClaimSchema>;
 
 export const ConflictInfoSchema = z.object({
   file: z.string(),
+  /** The functions both sides touch, when both claims name them. */
+  symbols: z.array(z.string()).optional(),
   conflictingClaimId: z.string(),
   memberId: z.string(),
   agentId: z.string(),

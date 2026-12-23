@@ -81,6 +81,13 @@ unreachable the guard stays out of the way. Other coding agents still rely on th
 **Watcher (any editor or agent):** `node $CLI watch` claims every file your checkout changed
 that the main branch does not have yet, and releases them once merged.
 
+**Conflicts per function:** the guard and the watcher read which functions a change touches in
+TypeScript, JavaScript, Python, Go and Java. Two people in the same function get the usual warning. Two
+people in different functions of one file do not: the agent only gets a note. New files, other
+languages, files that do not parse and claims made through the MCP tools still count as whole files.
+Only function names are sent to the hub, never code. A change that breaks a function in another
+place, for example through a shared type, is not detected.
+
 **Notifications:** set `SYNAPSE_SLACK_WEBHOOK` (a Slack incoming webhook URL), or `SYNAPSE_TELEGRAM_TOKEN` and
 `SYNAPSE_TELEGRAM_CHAT`, before `node $CLI hub start`.
 

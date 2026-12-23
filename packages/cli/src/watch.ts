@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { PulseData } from '@synapse-mcp/core';
+import { ClaimSymbols, PulseData, describeOverlap, overlapsBetween } from '@synapse-mcp/core';
 import { connect, currentBranch } from './guard.js';
+import { forkPoint, pendingSymbols } from './symbols.js';
 
 /** Files Synapse itself writes; every member has them, so they are never a real overlap. */
 const OWN_FILES = /^(\.synapse|\.claude\/|\.cursor\/|AGENTS\.md$|CLAUDE\.md$|\.github\/copilot-instructions\.md$)/;
@@ -33,39 +34,64 @@ export function pendingFiles(root: string): string[] {
   return [...new Set(files)].filter((f) => !OWN_FILES.test(f)).sort();
 }
 
+/** Parsing a huge branch every few seconds is not worth it, so past this many files claims cover whole files. */
+const MAX_PARSED_FILES = 200;
+
+async function symbolsOf(root: string, files: string[]): Promise<ClaimSymbols> {
+  const base = files.length <= MAX_PARSED_FILES ? forkPoint(root) : undefined;
+  const out: ClaimSymbols = {};
+  if (!base) return out;
+  for (const file of files) {
+    const symbols = await pendingSymbols(root, base, file);
+    if (symbols) out[file] = symbols;
+  }
+  return out;
+}
+
+/** The same text for the same coverage, whatever order the hub returns it in. */
+const fingerprint = (files: readonly string[], symbols: ClaimSymbols = {}) =>
+  JSON.stringify([...files].sort().map((f) => [f, [...(symbols[f] ?? [])].sort()]));
+
 /** One sync step: makes this checkout's claim on the hub match what git says. */
-export async function syncOnce(root: string): Promise<{ files: string[]; overlaps: string[] }> {
+export async function syncOnce(root: string): Promise<{ files: string[]; overlaps: string[]; nearby: string[] }> {
   const hub = await connect(root);
   const id = createHash('sha256').update(`${hub.member}:${root}`).digest('hex').slice(0, 12);
   const sessionId = `watch-${id}`;
   const identity = { sessionId, memberId: hub.member, agentId: hub.agentId };
   const files = pendingFiles(root);
+  const symbols = await symbolsOf(root, files);
 
   await hub.call('POST', '/sessions/register', { ...identity, role: 'developer' });
   const pulse = await hub.call<PulseData>('GET', '/pulse');
-  const mine = pulse.activeWips.filter((w) => w.sessionId === sessionId);
-  const unchanged = mine.length === 1 && [...mine[0]!.files].sort().join('\n') === files.join('\n');
+  const [current, ...extra] = pulse.activeWips.filter((w) => w.sessionId === sessionId);
+  const release = (wipId: string) => hub.call('DELETE', `/wip/${wipId}?sessionId=${sessionId}`);
+  for (const wip of extra) await release(wip.id);
 
-  if (unchanged) {
+  if (current && files.length === 0) {
+    await release(current.id);
+  } else if (current && fingerprint(current.files, current.symbols) === fingerprint(files, symbols)) {
     await hub.call('POST', `/sessions/${sessionId}/heartbeat`, {});
-  } else {
-    for (const wip of mine) await hub.call('DELETE', `/wip/${wip.id}?sessionId=${sessionId}`);
-    if (files.length > 0) {
-      const branch = currentBranch(root);
-      await hub.call('POST', '/wip', {
-        ...identity,
-        branch,
-        files,
-        intent: `Unmerged work on ${branch}`,
-        storyRef: branch,
-        ttlSeconds: hub.cfg.defaultWipTtlSeconds,
-      });
-    }
+  } else if (current) {
+    // Update in place: releasing first would tell the team these files are free.
+    await hub.call('PUT', `/wip/${current.id}`, { sessionId, files, symbols });
+  } else if (files.length > 0) {
+    const branch = currentBranch(root);
+    await hub.call('POST', '/wip', {
+      ...identity,
+      branch,
+      files,
+      symbols,
+      intent: `Unmerged work on ${branch}`,
+      storyRef: branch,
+      ttlSeconds: hub.cfg.defaultWipTtlSeconds,
+    });
   }
 
-  const held = pulse.activeWips.filter((w) => w.memberId !== hub.member);
-  const overlaps = files.flatMap((f) =>
-    held.filter((w) => w.files.includes(f)).map((w) => `${f} (${w.memberId})`),
-  );
-  return { files, overlaps: [...new Set(overlaps)] };
+  const found = { same: new Set<string>(), nearby: new Set<string>() };
+  for (const wip of pulse.activeWips.filter((w) => w.memberId !== hub.member)) {
+    for (const o of overlapsBetween({ files, symbols }, wip)) {
+      found[o.level].add(`${describeOverlap(o.file, o.symbols)} (${wip.memberId})`);
+    }
+  }
+  return { files, overlaps: [...found.same], nearby: [...found.nearby] };
 }

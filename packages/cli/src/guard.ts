@@ -3,15 +3,23 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PulseData } from '@synapse-mcp/core';
+import { PulseData, describeOverlap, overlapsBetween } from '@synapse-mcp/core';
 import { loadCredentials, loadSynapseConfig } from './commands.js';
+import { forkPoint, pendingSymbols, symbolsBetween } from './symbols.js';
 
 /** The fields of a Claude Code hook payload that the guard reads. */
 export interface HookInput {
   hook_event_name?: string;
   session_id?: string;
   cwd?: string;
-  tool_input?: { file_path?: string; notebook_path?: string };
+  tool_input?: {
+    file_path?: string;
+    notebook_path?: string;
+    old_string?: string;
+    new_string?: string;
+    replace_all?: boolean;
+    content?: string;
+  };
 }
 
 export interface GuardOptions {
@@ -69,6 +77,20 @@ export async function connect(root: string) {
   return { cfg, call, member, agentId: process.env.SYNAPSE_AGENT_ID ?? `agent-${user}` };
 }
 
+/** The functions an edit is about to touch, or undefined when only the whole file can be named. */
+async function plannedSymbols(root: string, file: string, input: HookInput): Promise<string[] | undefined> {
+  const { old_string: from, new_string: to, replace_all: all, content } = input.tool_input ?? {};
+  let before: string;
+  try {
+    before = fs.readFileSync(path.join(root, file), 'utf8');
+  } catch {
+    return undefined; // a new file
+  }
+  if (content !== undefined) return symbolsBetween(file, before, content);
+  if (!from || to === undefined || !before.includes(from)) return undefined;
+  return symbolsBetween(file, before, all ? before.replaceAll(from, () => to) : before.replace(from, () => to));
+}
+
 /**
  * Runs one hook event and returns what to print, if anything.
  * PreToolUse warns, PostToolUse claims the edited file, SessionEnd releases the claims.
@@ -87,18 +109,33 @@ export async function handleHook(input: HookInput, opts: GuardOptions = {}): Pro
   const pulse = await hub.call<PulseData>('GET', '/pulse');
 
   if (event === 'PreToolUse') {
-    const holders = pulse.activeWips.filter((w) => w.memberId !== hub.member && w.files.includes(file));
-    if (holders.length === 0) return undefined;
+    const others = pulse.activeWips.filter((w) => w.memberId !== hub.member && w.files.includes(file));
+    if (others.length === 0) return undefined;
+    const symbols = await plannedSymbols(root, file, input);
+    const plan = { files: [file], symbols: symbols && { [file]: symbols } };
+    const touching = others.map((wip) => ({ wip, overlap: overlapsBetween(plan, wip)[0]! }));
+    const describe = (wips: typeof others) =>
+      wips.map((w) => `${w.memberId} on ${w.branch} ("${w.intent}")`).join('; ');
+    const holders = touching.filter((t) => t.overlap.level === 'same').map((t) => t.wip);
+    if (holders.length === 0) {
+      // Other functions of the same file: tell the agent, but do not interrupt the person.
+      return {
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          additionalContext: `Synapse: other functions in ${file} are being edited by ${describe(others)}. Keep this edit small and leave their functions alone.`,
+        },
+      };
+    }
+    const shared = [...new Set(touching.flatMap((t) => t.overlap.symbols))];
     // Counting warnings is best effort; the warning itself must still be shown.
     await hub
       .call('POST', '/warnings', { memberId: hub.member, file, holders: holders.map((w) => w.memberId) })
       .catch(() => undefined);
-    const names = holders.map((w) => `${w.memberId} on ${w.branch} ("${w.intent}")`).join('; ');
     return {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: opts.strict ? 'deny' : 'ask',
-        permissionDecisionReason: `Synapse: ${file} is being edited by ${names}. Coordinate before changing it.`,
+        permissionDecisionReason: `Synapse: ${describeOverlap(file, shared)} is being edited by ${describe(holders)}. Coordinate before changing it.`,
       },
     };
   }
@@ -107,14 +144,23 @@ export async function handleHook(input: HookInput, opts: GuardOptions = {}): Pro
     const mine = pulse.activeWips.filter((w) => w.sessionId === sessionId);
     // A heartbeat renews all of this session's claims, so they do not lapse during a long session.
     if (mine.length > 0) await hub.call('POST', `/sessions/${encodeURIComponent(sessionId)}/heartbeat`, {});
-    if (mine.some((w) => w.files.includes(file))) return undefined;
+    const base = forkPoint(root);
+    const symbols = base ? await pendingSymbols(root, base, file) : undefined;
+    const covers = { files: [file], symbols: symbols && { [file]: symbols } };
+    const held = mine.find((w) => w.files.includes(file));
+    if (held) {
+      if (JSON.stringify(held.symbols?.[file]) !== JSON.stringify(symbols)) {
+        await hub.call('PUT', `/wip/${held.id}`, { sessionId, ...covers });
+      }
+      return undefined;
+    }
     const identity = { sessionId, memberId: hub.member, agentId: hub.agentId };
     await hub.call('POST', '/sessions/register', { ...identity, role: 'developer' });
     const branch = currentBranch(root);
     await hub.call('POST', '/wip', {
       ...identity,
       branch,
-      files: [file],
+      ...covers,
       intent: `Editing on ${branch}`,
       storyRef: branch,
       ttlSeconds: hub.cfg.defaultWipTtlSeconds,
