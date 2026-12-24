@@ -73,6 +73,10 @@ node $CLI invite ayse --url http://192.168.1.20:4747   # second terminal, one pe
 and add the printed MCP config to the coding agent. A clone does not provide a `synapse` command;
 the printed `synapse join ...` form is for the single-file install below.
 
+**Your own agent rules stay:** `init` and `join` add a marked Synapse section to `CLAUDE.md`, `AGENTS.md` and
+`.github/copilot-instructions.md`. Text outside the markers is never changed, and running them again updates
+only that section.
+
 **Guard (Claude Code):** run `node $CLI guard install` in the project folder. Before an edit,
 Claude Code asks you if a teammate holds that file (`--strict` blocks instead). After an edit the
 file is claimed automatically, and claims are released when the session ends. If the hub is
