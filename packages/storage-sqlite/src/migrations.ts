@@ -248,4 +248,8 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       PRIMARY KEY (source_repo, contract_name, target_repo)
     );
   ` },
+  { version: 8, sql: `
+    CREATE INDEX idx_contracts_source_pr ON contracts(project_id, source_pr);
+    CREATE INDEX idx_handoffs_source_pr ON handoffs(from_project_id, source_pr);
+  ` },
 ];

@@ -37,6 +37,12 @@ it('routes approved breaking contracts once per registered consumer, even in flo
     expect(proposed.status).toBe('pending_approval');
     expect((await decide(proposed.id, 'approve', agent)).statusCode).toBe(403);
     expect(storage.listOpenHandoffs('web')).toEqual([]);
+    const status = async () => (await app.inject({ url: '/repos/api/api/v1/pr-status', method: 'POST', headers: agent,
+      payload: { sourcePr, files: ['src/orders.ts'] } })).json();
+    for (const repo of ['api', 'web']) storage.claimWip({
+      projectId: repo, sessionId: repo, memberId: repo, agentId: 'bot', branch: 'orders', files: ['src/orders.ts', 'extra.ts'], intent: 'Edit orders',
+    });
+    expect(await status()).toEqual({ claims: [{ file: 'src/orders.ts', member: 'api', branch: 'orders' }], approvals: ['GET /orders@2'], handoffs: [] });
     expect((await decide(proposed.id, 'approve')).json().status).toBe('active');
     await decide(proposed.id, 'approve');
     for (const repo of ['web', 'mobile']) {
@@ -45,6 +51,7 @@ it('routes approved breaking contracts once per registered consumer, even in flo
       }]);
     }
     expect(storage.listOpenHandoffs('api')).toEqual([]);
+    expect(await status()).toMatchObject({ approvals: [], handoffs: [{ repo: 'mobile', status: 'open' }, { repo: 'web', status: 'open' }] });
   } finally {
     await app.close();
     storage.close();

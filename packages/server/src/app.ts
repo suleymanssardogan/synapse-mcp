@@ -28,9 +28,11 @@ import {
   WorkflowProfileSchema,
   RepoIdSchema,
   WorkspaceIdSchema,
+  WorkspacePrStatus,
   WorkspaceReposSchema,
   describeOverlap,
   normalizeRepoPath,
+  normalizeRepoPaths,
 } from '@synapse-mcp/core';
 
 export interface HubServerOptions {
@@ -157,6 +159,7 @@ const CreateHandoffBody = z.object({
   sessionId: z.string().optional(),
   toRole: z.string().min(1),
   toRepo: RepoIdSchema.optional(),
+  sourcePr: PullRequestUrlSchema.optional(),
   toAgentId: z.string().optional(),
   title: z.string().min(1).max(200),
   summary: z.string().min(1).max(2000),
@@ -693,6 +696,18 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
     }));
 
     api.get('/overview', async () => buildOverview(storage, projectId, workflowProfile, membershipScope));
+
+    if (workspace) api.post('/pr-status', async (req): Promise<WorkspacePrStatus> => {
+      const input = z.object({ sourcePr: PullRequestUrlSchema, files: z.array(z.string()).max(6000) }).parse(req.body);
+      const files = new Set(normalizeRepoPaths(input.files));
+      const claims = storage.listActiveWips(projectId).flatMap((claim) => claim.files.filter((file) => files.has(file))
+        .map((file) => ({ file, member: claim.memberId, branch: claim.branch })));
+      const approvals = storage.listPrContracts(projectId, input.sourcePr).filter((contract) => contract.status === 'pending_approval')
+        .map((contract) => `${contract.name}@${contract.contractVersion}`);
+      const handoffs = storage.listPrHandoffs(projectId, input.sourcePr).filter((task) => workspace.eventsByRepo.has(task.projectId))
+        .map((task) => ({ repo: task.projectId, title: task.title, status: task.status }));
+      return { claims, approvals, handoffs };
+    });
 
     api.post('/invites', { preHandler: requireAdmin }, async (req) => {
       const body = InviteBody.parse(req.body);

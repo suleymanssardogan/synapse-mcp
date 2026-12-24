@@ -1121,12 +1121,24 @@ export class SqliteStorage implements StoragePort {
     return row ? this.mapContract(row) : undefined;
   }
 
+  listPrContracts(projectId: string, sourcePr: string): ApiContract[] {
+    const rows = this.db.prepare('SELECT * FROM contracts WHERE project_id = ? AND source_pr = ? ORDER BY seq')
+      .all(projectId, sourcePr) as SqlRow[];
+    return rows.map((row) => this.mapContract(row));
+  }
+
   // ---- A2A Handoffs ----
 
   listOpenHandoffs(projectId: string, limit = -1): AgentHandoff[] {
     const rows = this.db.prepare(
       `SELECT * FROM handoffs WHERE project_id = ? AND status IN ('open', 'in_progress', 'pending_approval') ORDER BY seq DESC LIMIT ?`,
     ).all(projectId, limit) as SqlRow[];
+    return rows.map((row) => this.mapHandoff(row));
+  }
+
+  listPrHandoffs(sourceRepo: string, sourcePr: string): AgentHandoff[] {
+    const rows = this.db.prepare('SELECT * FROM handoffs WHERE from_project_id = ? AND source_pr = ? ORDER BY seq')
+      .all(sourceRepo, sourcePr) as SqlRow[];
     return rows.map((row) => this.mapHandoff(row));
   }
 
