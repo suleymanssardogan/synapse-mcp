@@ -42,6 +42,12 @@ main{max-width:880px;margin:0 auto;padding:0 20px 80px}
 section{animation:in .35s var(--ease)}
 @keyframes in{from{opacity:0;transform:translateY(8px);filter:blur(3px)}}
 .hero{padding:52px 0 30px;display:grid;gap:8px}
+#repo-summary h2{margin-top:28px}
+#repo-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,225px),1fr));gap:8px}
+.repo-card{display:grid;gap:3px;text-align:left;padding:12px 14px;border:1px solid var(--line);border-radius:14px;background:var(--card);overflow-wrap:anywhere}
+.repo-card[aria-pressed="true"]{border-color:var(--ink)}
+.repo-card span{font-size:13px;color:var(--soft)}
+select.chip{font:inherit;color:inherit;max-width:min(220px,45vw)}
 .card,.person,.col article,details{background:var(--card);border:1px solid var(--line);border-radius:20px;box-shadow:var(--shadow)}
 .card.conflict{display:flex;flex-wrap:wrap;gap:14px;align-items:center;justify-content:space-between;padding:18px 22px;margin-bottom:14px;box-shadow:0 0 0 4px var(--warn-glow),0 10px 40px var(--warn-glow);border-color:transparent}
 .people{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,380px),1fr));gap:14px}

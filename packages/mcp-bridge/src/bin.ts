@@ -22,13 +22,15 @@ function loadConfig(repoRoot: string) {
   });
 }
 
-function loadAgentToken(projectId: string): string {
+function loadAgentToken(projectId: string, workspaceId?: string): string {
   const fromEnv = process.env.SYNAPSE_AGENT_TOKEN ?? process.env.SYNAPSE_TOKEN;
   if (fromEnv) return fromEnv;
 
   const home = process.env.SYNAPSE_HOME ?? path.join(os.homedir(), '.synapse');
   const safeId = projectId.replace(/[^a-zA-Z0-9._-]/g, '_');
-  const credFile = path.join(home, 'credentials', `${safeId}.json`);
+  const credFile = workspaceId
+    ? path.join(home, 'workspaces', `${workspaceId}.json`)
+    : path.join(home, 'credentials', `${safeId}.json`);
   if (fs.existsSync(credFile)) {
     const creds = SynapseCredentialsSchema.parse(JSON.parse(fs.readFileSync(credFile, 'utf8')));
     return creds.agentToken;
@@ -41,7 +43,8 @@ function loadAgentToken(projectId: string): string {
 async function main() {
   const repoRoot = process.env.SYNAPSE_REPO_ROOT ?? process.cwd();
   const cfg = loadConfig(repoRoot);
-  const token = loadAgentToken(cfg.projectId);
+  const token = loadAgentToken(cfg.projectId, cfg.workspaceId);
+  const agentId = process.env.SYNAPSE_AGENT_ID ?? `agent-${os.userInfo().username}`;
 
   const bridge = new BridgeService({
     repoRoot,
@@ -49,7 +52,8 @@ async function main() {
     hubUrl: process.env.SYNAPSE_HUB_URL ?? cfg.hubUrl,
     token,
     memberId: process.env.SYNAPSE_MEMBER_ID ?? os.userInfo().username,
-    agentId: process.env.SYNAPSE_AGENT_ID ?? `agent-${os.userInfo().username}`,
+    agentId,
+    sessionKey: cfg.workspaceId ? `${cfg.workspaceId}-${cfg.projectId}-${agentId}` : undefined,
     role: process.env.SYNAPSE_AGENT_ROLE ?? 'developer',
     privacyMode: cfg.privacyMode,
     defaultSprintId: cfg.defaultSprintId,

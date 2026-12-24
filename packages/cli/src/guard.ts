@@ -41,7 +41,7 @@ export function currentBranch(root: string): string {
 
 export async function connect(root: string) {
   const cfg = loadSynapseConfig(root);
-  const token = process.env.SYNAPSE_AGENT_TOKEN ?? loadCredentials(cfg.projectId)?.agentToken;
+  const token = process.env.SYNAPSE_AGENT_TOKEN ?? loadCredentials(cfg.projectId, cfg.workspaceId)?.agentToken;
   if (!token) throw new Error('No agent key on this machine');
 
   const call = async <T>(method: string, endpoint: string, body?: unknown): Promise<T> => {
@@ -59,8 +59,8 @@ export async function connect(root: string) {
   };
 
   // A personal key names its owner. The shared key does not, so fall back to the bridge's default.
-  const who = await call<{ projectId: string; name: string }>('GET', '/me');
-  if (who.projectId !== cfg.projectId) throw new Error('Hub project differs from .synapse.json');
+  const who = await call<{ projectId: string; workspaceId?: string; name: string }>('GET', '/me');
+  if (who.projectId !== cfg.projectId || who.workspaceId !== cfg.workspaceId) throw new Error('Hub project differs from .synapse.json');
   const user = os.userInfo().username;
   const member = who.name === 'shared agent' ? (process.env.SYNAPSE_MEMBER_ID ?? user) : who.name;
   return { cfg, call, member, agentId: process.env.SYNAPSE_AGENT_ID ?? `agent-${user}` };

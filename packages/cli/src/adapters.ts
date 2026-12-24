@@ -7,6 +7,7 @@ export type IdeAdapter = 'agents-md' | 'cursor' | 'claude' | 'copilot';
 
 export interface HarnessRuleOptions {
   projectId: string;
+  workspace?: boolean;
   workflowProfile: WorkflowProfile;
   privacyMode: PrivacyMode;
 }
@@ -32,7 +33,7 @@ export function renderCanonicalHarnessRules(opts: HarnessRuleOptions): string {
 3. **Blast Radius Check:** Before refactoring shared APIs or schemas, call \`query_impact\` to inspect connected decisions, contracts, and lessons in the Graph Brain.
 4. **Progressive Disclosure:** Never dump full history into context. Use \`get_sprint_pulse(verbosity="compact")\` and fetch specific items with \`get_context_detail(kind, id)\`.
 5. **A2A Handoffs:** When finishing work that another role/agent depends on, call \`send_agent_handoff\` with a concrete Definition of Done (\`dodChecklist\`).
-6. **End of Task:** Call \`release_wip\` and record any non-obvious bug/environment fix via \`share_lesson\`.
+6. **End of Task:** Call \`release_wip\` and record any non-obvious bug/environment fix via \`share_lesson\`.${opts.workspace ? '\n7. For a handoff to another repository, set `toRepo` to its workspace repository ID and give paths relative to the destination repository.' : ''}
 
 ## Governance & Security Rules
 ${storyRule}
