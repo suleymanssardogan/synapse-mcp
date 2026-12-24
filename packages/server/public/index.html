@@ -25,6 +25,7 @@
     <nav id="tabs" role="tablist">
       <span id="pill" aria-hidden="true"></span>
       <button role="tab" data-view="now">Now</button>
+      <button role="tab" data-view="inbox" id="inbox-tab" hidden>Inbox</button>
       <button role="tab" data-view="review">Review <b id="n-review"></b></button>
       <button role="tab" data-view="tasks">Handoffs</button>
       <button role="tab" data-view="memory">Memory</button>
@@ -37,6 +38,10 @@
   </header>
 
   <main id="main">
+    <section data-panel="inbox" id="view-inbox" hidden>
+      <div class="hero"><h1>Workspace inbox</h1></div>
+      <div id="inbox" aria-live="polite"></div>
+    </section>
     <section id="view-now" data-panel="now">
       <div id="repo-summary" hidden>
         <h2>Repositories</h2>

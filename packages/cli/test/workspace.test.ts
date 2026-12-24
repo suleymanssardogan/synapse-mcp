@@ -86,6 +86,12 @@ it('shares one member key across repos, isolates strict leases, and routes an MC
     expect((await runStatus(webRepo)).openHandoffs).toMatchObject([{
       projectId: 'web', fromProjectId: 'api', fromMemberId: 'sam', toRole: 'frontend', relatedFiles: ['src/index.ts'],
     }]);
+    expect((await app.inject('/api/v1/workspace/inbox')).statusCode).toBe(401);
+    expect((await app.inject({ url: '/api/v1/workspace/inbox', headers })).json()).toMatchObject({
+      handoffs: [{ repo: 'web', fromRepo: 'api', title: 'Update the API client', to: 'frontend' }],
+      approvals: [],
+      freed: [],
+    });
     await mcp.close();
     mcp = undefined;
 
