@@ -21,7 +21,7 @@ import { installPrComment } from './pr-comment.js';
 import { TOOLS, SetupResult, parseTools, setupTools } from './tools.js';
 import { askForFile, collectFreed } from './wait.js';
 import { syncOnce } from './watch.js';
-import { addWorkspaceRepo, backupWorkspace, connectWorkspaceRepo, initWorkspace, inviteToWorkspace, joinWorkspace, listWorkspaceRepos, startWorkspace } from './workspace.js';
+import { addWorkspaceRepo, backupWorkspace, connectWorkspaceRepo, initWorkspace, inviteToWorkspace, joinWorkspace, listWorkspaceRepos, listWorkspaceSubscriptions, setWorkspaceSubscription, startWorkspace } from './workspace.js';
 
 function reportSetup(tools: readonly HookTool[], result: SetupResult): void {
   console.log(`Connected ${tools.join(', ')}. Written: ${result.written.join(', ') || 'nothing'}`);
@@ -142,6 +142,20 @@ workspace.command('list <url>')
     for (const repo of result.repos) {
       console.log(`${repo.id}\t${repo.activeClaims} active claims\t${repo.conflicts} overlaps\t${repo.pendingApprovals} pending approvals`);
     }
+  });
+workspace.command('subscribe <url> <sourceRepo> <contractName> <targetRepo>')
+  .description('Route an approved breaking contract change to a consuming repo (admin)')
+  .option('--role <role>', 'Role that receives the handoff', 'developer')
+  .option('--remove', 'Remove this subscription')
+  .action(async (url, sourceRepo, contractName, targetRepo, opts) => {
+    const result = await setWorkspaceSubscription(url, { sourceRepo, contractName, targetRepo, toRole: opts.role }, opts.remove);
+    console.log('removed' in result ? (result.removed ? 'Subscription removed.' : 'No matching subscription.') : `${targetRepo} follows ${sourceRepo} / ${contractName}.`);
+  });
+workspace.command('subscriptions <url>')
+  .description('List repository contract subscriptions')
+  .action(async (url) => {
+    const items = await listWorkspaceSubscriptions(url);
+    for (const item of items) console.log(`${item.sourceRepo}\t${item.contractName}\t${item.targetRepo}\t${item.toRole}`);
   });
 workspace.command('connect <url> <repo>')
   .description('Connect the current checkout and coding tools to a workspace repository')

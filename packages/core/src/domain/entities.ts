@@ -67,6 +67,16 @@ export type DecisionEngineConfig = z.infer<typeof DecisionEngineConfigSchema>;
 
 export const WorkspaceIdSchema = z.uuid();
 export const RepoIdSchema = z.string().max(64).regex(/^[a-z0-9]+(?:[._-][a-z0-9]+)*$/);
+export const PullRequestUrlSchema = z.string().trim()
+  .regex(/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*$/i, 'Expected a GitHub pull request URL')
+  .transform((url) => url.toLowerCase());
+export const ContractSubscriptionSchema = z.object({
+  sourceRepo: RepoIdSchema,
+  contractName: z.string().trim().min(1).max(200),
+  targetRepo: RepoIdSchema,
+  toRole: z.string().trim().min(1).max(80).default('developer'),
+});
+export type ContractSubscription = z.infer<typeof ContractSubscriptionSchema>;
 export const WorkspaceReposSchema = z.array(RepoIdSchema).min(1).max(50)
   .refine((repos) => new Set(repos).size === repos.length, 'Repository IDs must be unique');
 
@@ -174,6 +184,7 @@ export const ApiContractSchema = z.object({
   storyRef: z.string().max(64).optional(),
   name: z.string().min(1).max(200),
   contractVersion: z.string().min(1).max(32),
+  sourcePr: PullRequestUrlSchema.optional(),
   kind: z.enum(['rest', 'graphql', 'rpc', 'type', 'event']),
   breaking: z.boolean().default(false),
   schema: z.string().min(1).max(8000),
@@ -200,6 +211,8 @@ export const AgentHandoffSchema = z.object({
   id: z.string().min(1),
   projectId: z.string().min(1),
   fromProjectId: RepoIdSchema.optional(),
+  fromContractId: z.string().optional(),
+  sourcePr: PullRequestUrlSchema.optional(),
   sprintId: z.string().min(1).default('sprint-1'),
   storyRef: z.string().max(64).optional(),
   fromAgent: z.string().min(1),

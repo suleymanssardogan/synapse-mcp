@@ -108,6 +108,7 @@ export function createSynapseMcpServer(bridge: BridgeService): McpServer {
     {
       name: z.string().min(1).max(200),
       contractVersion: z.string().min(1).max(32),
+      sourcePr: z.string().optional().describe('GitHub pull request URL for the proposed API change'),
       kind: z.enum(['rest', 'graphql', 'rpc', 'type', 'event']),
       breaking: z.boolean().optional(),
       schema: z.string().min(1).max(8000),

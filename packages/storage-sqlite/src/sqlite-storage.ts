@@ -13,6 +13,7 @@ import {
   ClaimWipResult,
   ConcurrencyConflictError,
   ConflictInfo,
+  ContractSubscription,
   ContextSearchResult,
   CreateHandoffInput,
   DecisionRecord,
@@ -987,6 +988,22 @@ export class SqliteStorage implements StoragePort {
 
   // ---- Contracts ----
 
+  listContractSubscriptions(): ContractSubscription[] {
+    return this.db.prepare(`SELECT source_repo AS sourceRepo, contract_name AS contractName, target_repo AS targetRepo, to_role AS toRole
+      FROM contract_subscriptions ORDER BY source_repo, contract_name, target_repo`).all() as unknown as ContractSubscription[];
+  }
+
+  saveContractSubscription(item: ContractSubscription): void {
+    this.db.prepare(`INSERT INTO contract_subscriptions (source_repo, contract_name, target_repo, to_role) VALUES (?, ?, ?, ?)
+      ON CONFLICT (source_repo, contract_name, target_repo) DO UPDATE SET to_role = excluded.to_role`)
+      .run(item.sourceRepo, item.contractName, item.targetRepo, item.toRole);
+  }
+
+  removeContractSubscription(item: Omit<ContractSubscription, 'toRole'>): boolean {
+    return Number(this.db.prepare('DELETE FROM contract_subscriptions WHERE source_repo = ? AND contract_name = ? AND target_repo = ?')
+      .run(item.sourceRepo, item.contractName, item.targetRepo).changes) > 0;
+  }
+
   proposeContract(input: ProposeContractInput): ApiContract {
     return this.withTransaction(() => {
       const existingId = this.lookupIdempotency(input.projectId, 'contract', input.idempotencyKey);
@@ -1021,8 +1038,8 @@ export class SqliteStorage implements StoragePort {
       this.db
         .prepare(
           `INSERT INTO contracts
-           (id, project_id, sprint_id, story_ref, name, contract_version, kind, breaking, schema_text, related_files_json, status, version, seq, proposed_by, idempotency_key, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
+           (id, project_id, sprint_id, story_ref, name, contract_version, kind, breaking, schema_text, related_files_json, status, version, seq, proposed_by, idempotency_key, created_at, updated_at, source_pr)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -1041,6 +1058,7 @@ export class SqliteStorage implements StoragePort {
           input.idempotencyKey ?? null,
           now,
           now,
+          input.sourcePr ?? null,
         );
 
       this.saveIdempotency(input.projectId, 'contract', input.idempotencyKey, id);
@@ -1080,6 +1098,7 @@ export class SqliteStorage implements StoragePort {
         storyRef: input.storyRef,
         name: input.name,
         contractVersion: input.contractVersion,
+        sourcePr: input.sourcePr,
         kind: input.kind,
         breaking,
         schema: input.schema,
@@ -1141,8 +1160,8 @@ export class SqliteStorage implements StoragePort {
       this.db
         .prepare(
           `INSERT INTO handoffs
-           (id, project_id, sprint_id, story_ref, from_agent, from_member_id, to_role, to_agent_id, title, summary, snippet, related_files_json, dod_checklist_json, status, version, seq, idempotency_key, created_at, updated_at, from_project_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 1, ?, ?, ?, ?, ?)`,
+           (id, project_id, sprint_id, story_ref, from_agent, from_member_id, to_role, to_agent_id, title, summary, snippet, related_files_json, dod_checklist_json, status, version, seq, idempotency_key, created_at, updated_at, from_project_id, from_contract_id, source_pr)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 1, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -1163,6 +1182,8 @@ export class SqliteStorage implements StoragePort {
           now,
           now,
           input.fromProjectId ?? null,
+          input.fromContractId ?? null,
+          input.sourcePr ?? null,
         );
 
       this.saveIdempotency(input.projectId, kind, input.idempotencyKey, id);
@@ -1184,6 +1205,8 @@ export class SqliteStorage implements StoragePort {
         id,
         projectId: input.projectId,
         fromProjectId: input.fromProjectId,
+        fromContractId: input.fromContractId,
+        sourcePr: input.sourcePr,
         sprintId,
         storyRef: input.storyRef,
         fromAgent: input.fromAgent,
@@ -1384,6 +1407,32 @@ export class SqliteStorage implements StoragePort {
   }
 
   // ---- HITL Approvals ----
+
+  decideWorkspaceApproval(input: ApprovalDecisionInput, repos: readonly string[]) {
+    return this.withTransaction(() => {
+      const approval = this.decideApproval(input);
+      const handoffs: AgentHandoff[] = [];
+      if (input.decision !== 'approve' || !('contractVersion' in approval) || !approval.breaking) return { approval, handoffs };
+
+      for (const subscription of this.listContractSubscriptions()) {
+        if (subscription.sourceRepo !== input.projectId || subscription.contractName !== approval.name || !repos.includes(subscription.targetRepo)) continue;
+        const contract = `${approval.name}@${approval.contractVersion}`;
+        handoffs.push(this.createHandoff({
+          projectId: subscription.targetRepo,
+          fromProjectId: input.projectId,
+          fromContractId: approval.id,
+          sourcePr: approval.sourcePr,
+          fromAgent: 'synapse', fromMemberId: 'synapse',
+          toRole: subscription.toRole,
+          title: `Adapt to ${contract}`.slice(0, 200),
+          summary: `Breaking contract ${contract} was approved in ${input.projectId}. Inspect the approved contract before updating the consumer.`,
+          dodChecklist: [{ item: 'Update the consumer for the approved contract', verified: false }, { item: 'Run the affected consumer tests', verified: false }],
+          idempotencyKey: `contract-subscription:${approval.id}`,
+        }));
+      }
+      return { approval, handoffs };
+    });
+  }
 
   listPendingApprovals(projectId: string): PendingApprovalItem[] {
     const items: PendingApprovalItem[] = [];
@@ -1970,6 +2019,7 @@ export class SqliteStorage implements StoragePort {
       storyRef: r.story_ref ? String(r.story_ref) : undefined,
       name: String(r.name),
       contractVersion: String(r.contract_version),
+      sourcePr: r.source_pr ? String(r.source_pr) : undefined,
       kind: String(r.kind) as ApiContract['kind'],
       breaking: Boolean(r.breaking),
       schema: String(r.schema_text),
@@ -1991,6 +2041,8 @@ export class SqliteStorage implements StoragePort {
       id: String(r.id),
       projectId: String(r.project_id),
       fromProjectId: r.from_project_id ? String(r.from_project_id) : undefined,
+      fromContractId: r.from_contract_id ? String(r.from_contract_id) : undefined,
+      sourcePr: r.source_pr ? String(r.source_pr) : undefined,
       sprintId: String(r.sprint_id),
       storyRef: r.story_ref ? String(r.story_ref) : undefined,
       fromAgent: String(r.from_agent),

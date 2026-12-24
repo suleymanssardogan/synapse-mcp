@@ -12,6 +12,7 @@ import {
   ActorRole,
   AgentHandoff,
   ClaimWipResult,
+  ContractSubscriptionSchema,
   CascadeDecisionEngine,
   DecisionEnginePort,
   GraphNodeKindSchema,
@@ -19,6 +20,7 @@ import {
   MIN_TOKEN_LENGTH,
   PrivacyGuard,
   PrivacyMode,
+  PullRequestUrlSchema,
   StoragePort,
   SynapseError,
   TeamMember,
@@ -137,6 +139,7 @@ const ProposeContractBody = z.object({
   storyRef: z.string().optional(),
   name: z.string().min(1).max(200),
   contractVersion: z.string().min(1).max(32),
+  sourcePr: PullRequestUrlSchema.optional(),
   kind: z.enum(['rest', 'graphql', 'rpc', 'type', 'event']),
   breaking: z.boolean().optional(),
   schema: z.string().min(1).max(8000),
@@ -425,6 +428,19 @@ export function createWorkspaceServer(options: WorkspaceServerOptions): FastifyI
   }));
   app.get('/api/v1/workspace/inbox', { preHandler: authenticate }, async (req: AuthedRequest) =>
     buildWorkspaceInbox(storage, repos, req.member?.name));
+  app.get('/api/v1/workspace/subscriptions', { preHandler: authenticate }, async () =>
+    storage.listContractSubscriptions().filter((item) => repos.includes(item.sourceRepo) && repos.includes(item.targetRepo)));
+  app.post('/api/v1/workspace/subscriptions', { preHandler: [authenticate, requireAdmin] }, async (req, reply) => {
+    const item = ContractSubscriptionSchema.parse(req.body);
+    if (item.sourceRepo === item.targetRepo || !repos.includes(item.sourceRepo) || !repos.includes(item.targetRepo)) {
+      return reply.code(400).send({ error: 'VALIDATION_ERROR', message: 'Choose two different registered workspace repositories' });
+    }
+    storage.saveContractSubscription(item);
+    return item;
+  });
+  app.delete('/api/v1/workspace/subscriptions', { preHandler: [authenticate, requireAdmin] }, async (req) => ({
+    removed: storage.removeContractSubscription(ContractSubscriptionSchema.omit({ toRole: true }).parse(req.body)),
+  }));
   app.post('/api/v1/workspace/invites', { preHandler: [authenticate, requireAdmin] }, async (req) => {
     const body = InviteBody.parse(req.body);
     return { ...storage.createInvite(workspace.membershipScope, body.name, body.ttlSeconds), name: body.name };
@@ -876,13 +892,15 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
 
       // Even if an agent sets breaking=false, escalate to breaking/HITL if the decision cascade flags risk
       const effectiveBreaking = Boolean(body.breaking) || riskEval.escalateToHuman;
+      const subscribed = effectiveBreaking && workspace && storage.listContractSubscriptions().some((item) =>
+        item.sourceRepo === projectId && item.contractName === body.name && workspace.eventsByRepo.has(item.targetRepo));
 
       const record = storage.proposeContract({
         ...body,
         breaking: effectiveBreaking,
         projectId,
         schema: sanitizedSchema,
-        workflowProfile,
+        workflowProfile: subscribed && workflowProfile === 'flow' ? 'balanced' : workflowProfile,
       });
       events.emit('event', { type: 'contract.proposed', data: { ...record, riskEval } });
       return record;
@@ -957,19 +975,23 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
     api.post('/approvals/:id/decide', { preHandler: requireAdmin }, async (req) => {
       const { id } = req.params as { id: string };
       const body = ApprovalDecideBody.parse(req.body);
-      const result = storage.decideApproval({
+      const input = {
         projectId,
         targetKind: body.targetKind,
         targetId: id,
         decision: body.decision,
         reviewer: body.reviewer,
         reason: body.reason,
-      });
+      };
+      const { approval, handoffs } = workspace
+        ? storage.decideWorkspaceApproval(input, [...workspace.eventsByRepo.keys()])
+        : { approval: storage.decideApproval(input), handoffs: [] };
+      for (const handoff of handoffs) workspace?.eventsByRepo.get(handoff.projectId)?.emit('event', { type: 'handoff.assigned', data: handoff });
       events.emit('event', {
         type: 'approval.resolved',
         data: { targetKind: body.targetKind, id, decision: body.decision },
       });
-      return result;
+      return approval;
     });
 
     // ---- Graph Blast Radius ----
