@@ -51,6 +51,8 @@ it('shares one member key across repos, isolates strict leases, and routes an MC
     expect(loadSynapseConfig(apiRepo).workspaceId).toBe(loadSynapseConfig(webRepo).workspaceId);
     expect(fs.readdirSync(path.dirname(joined.credentialsFile))).toHaveLength(1);
     expect((await runDoctor(apiRepo)).ok).toBe(true);
+    const clientHealth = async () => (await app.inject({ url: '/api/v1/workspace/clients', headers })).json();
+    expect(await clientHealth()).toEqual({ members: ['sam'], clients: [] });
 
     const edit = (cwd: string, session_id: string) => runHook({
       cwd, session_id, hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: 'src/index.ts' },
@@ -58,6 +60,11 @@ it('shares one member key across repos, isolates strict leases, and routes an MC
     expect(await edit(apiRepo, 'same-session')).toEqual({});
     expect(await edit(webRepo, 'same-session')).toEqual({});
     expect((await edit(apiRepo, 'other-session')).stdout).toMatchObject({ hookSpecificOutput: { permissionDecision: 'deny' } });
+    const reports = (await clientHealth()).clients;
+    expect(reports).toHaveLength(2);
+    expect(reports).toEqual(expect.arrayContaining(['api', 'web'].map((repo) => expect.objectContaining({
+      repo, client: 'claude-compatible', event: 'before', strict: true, memberId: 'sam', lastSeenAt: expect.any(String),
+    }))));
     expect((await runStatus(apiRepo)).activeWips.map((claim) => claim.projectId)).toEqual(['api']);
     expect((await runStatus(webRepo)).activeWips.map((claim) => claim.projectId)).toEqual(['web']);
     expect((await listWorkspaceRepos(url)).repos.map((repo) => [repo.id, repo.activeClaims, repo.conflicts])).toEqual([
@@ -109,6 +116,7 @@ it('shares one member key across repos, isolates strict leases, and routes an MC
     for (const repo of ['api', 'web']) {
       expect((await app.inject({ url: `/repos/${repo}/api/v1/me`, headers })).statusCode).toBe(401);
     }
+    expect((await app.inject({ url: '/api/v1/workspace/clients', headers: adminHeaders })).json()).toEqual({ members: [], clients: [] });
 
     await running.app.close();
     running = undefined;

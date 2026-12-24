@@ -17,6 +17,7 @@ import {
   DecisionEnginePort,
   GraphNodeKindSchema,
   HandoffStatusSchema,
+  HookObservationSchema,
   MIN_TOKEN_LENGTH,
   PrivacyGuard,
   PrivacyMode,
@@ -431,6 +432,14 @@ export function createWorkspaceServer(options: WorkspaceServerOptions): FastifyI
   }));
   app.get('/api/v1/workspace/inbox', { preHandler: authenticate }, async (req: AuthedRequest) =>
     buildWorkspaceInbox(storage, repos, req.member?.name));
+  app.get('/api/v1/workspace/clients', { preHandler: authenticate }, async () => {
+    const members = storage.listMembers(workspace.membershipScope);
+    const membersById = new Set(members.map((member) => member.id));
+    const clients = repos.flatMap((repo) => storage.listHookObservations(repo).flatMap(({ memberKey, ...sample }) =>
+      membersById.has(memberKey) || memberKey.startsWith('shared:') ? [{ repo, ...sample }] : [],
+    )).sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt));
+    return { members: members.map((member) => member.name), clients };
+  });
   app.get('/api/v1/workspace/subscriptions', { preHandler: authenticate }, async () =>
     storage.listContractSubscriptions().filter((item) => repos.includes(item.sourceRepo) && repos.includes(item.targetRepo)));
   app.post('/api/v1/workspace/subscriptions', { preHandler: [authenticate, requireAdmin] }, async (req, reply) => {
@@ -696,6 +705,12 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
     }));
 
     api.get('/overview', async () => buildOverview(storage, projectId, workflowProfile, membershipScope));
+
+    if (workspace) api.post('/hook-observations', async (req: AuthedRequest) => {
+      const item = bindIdentity(req, HookObservationSchema.parse(req.body));
+      storage.recordHookObservation(projectId, { ...item, memberKey: req.member?.id ?? `shared:${item.memberId}` });
+      return { ok: true };
+    });
 
     if (workspace) api.post('/pr-status', async (req): Promise<WorkspacePrStatus> => {
       const input = z.object({ sourcePr: PullRequestUrlSchema, files: z.array(z.string()).max(6000) }).parse(req.body);

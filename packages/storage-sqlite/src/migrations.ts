@@ -252,4 +252,17 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
     CREATE INDEX idx_contracts_source_pr ON contracts(project_id, source_pr);
     CREATE INDEX idx_handoffs_source_pr ON handoffs(from_project_id, source_pr);
   ` },
+  { version: 9, sql: `
+    CREATE TABLE hook_observations (
+      project_id TEXT NOT NULL,
+      member_key TEXT NOT NULL,
+      member_id TEXT NOT NULL,
+      agent_id TEXT NOT NULL,
+      client TEXT NOT NULL,
+      event TEXT NOT NULL,
+      strict INTEGER NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      PRIMARY KEY(project_id, member_key, agent_id, client)
+    );
+  ` },
 ];

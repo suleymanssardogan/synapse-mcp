@@ -27,6 +27,7 @@ import {
   GraphNodeKind,
   GraphScope,
   HandoffStatus,
+  HookObservation,
   INACTIVE_GRAPH_STATUSES,
   InvalidStateTransitionError,
   NotFoundError,
@@ -34,6 +35,7 @@ import {
   ProposeContractInput,
   ProposeDecisionInput,
   PulseData,
+  RecordedHookObservation,
   RegisterSessionInput,
   ReleaseWipInput,
   ReserveWipResult,
@@ -103,6 +105,23 @@ export class SqliteStorage implements StoragePort {
 
   getWorkspaceId(): string | undefined {
     return this.getHubState(':workspace', 'owner');
+  }
+
+  recordHookObservation(projectId: string, item: HookObservation): void {
+    this.db.prepare(`INSERT INTO hook_observations (project_id, member_key, member_id, agent_id, client, event, strict, last_seen_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(project_id, member_key, agent_id, client) DO UPDATE SET
+        event = excluded.event, strict = excluded.strict, last_seen_at = excluded.last_seen_at`)
+      .run(projectId, item.memberKey, item.memberId, item.agentId, item.client, item.event, Number(item.strict), nowIso());
+  }
+
+  listHookObservations(projectId: string): RecordedHookObservation[] {
+    const rows = this.db.prepare('SELECT * FROM hook_observations WHERE project_id = ? ORDER BY last_seen_at DESC').all(projectId) as SqlRow[];
+    return rows.map((row) => ({
+      memberKey: String(row.member_key), memberId: String(row.member_id), agentId: String(row.agent_id),
+      client: row.client as HookObservation['client'], event: row.event as HookObservation['event'],
+      strict: Boolean(row.strict), lastSeenAt: String(row.last_seen_at),
+    }));
   }
 
   private runMigrations(): void {

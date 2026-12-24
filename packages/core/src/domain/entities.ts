@@ -76,6 +76,15 @@ export const WorkspacePrStatusSchema = z.object({
   handoffs: z.array(z.object({ repo: RepoIdSchema, title: z.string(), status: HandoffStatusSchema })),
 });
 export type WorkspacePrStatus = z.infer<typeof WorkspacePrStatusSchema>;
+export const HookObservationSchema = z.object({
+  client: z.enum(['claude', 'copilot', 'claude-compatible', 'cursor', 'codex', 'gemini', 'devin']),
+  event: z.enum(['before', 'after', 'end']),
+  strict: z.boolean(),
+  memberId: z.string().min(1).max(128),
+  agentId: z.string().min(1).max(128),
+});
+export type HookObservation = z.infer<typeof HookObservationSchema> & { memberKey: string };
+export type RecordedHookObservation = HookObservation & { lastSeenAt: string };
 export const ContractSubscriptionSchema = z.object({
   sourceRepo: RepoIdSchema,
   contractName: z.string().trim().min(1).max(200),

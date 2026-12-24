@@ -197,6 +197,11 @@ changed paths, linked approvals, and cross-repo handoff status. It uses your aut
 checks that the PR belongs to the checkout's Git remote. Add `--publish` to post or update your Synapse PR
 comment. Use `--remote upstream` when upstream is the PR's base repository.
 
+The workspace **Clients** view shows the latest hook report accepted by the Hub for each repo, member,
+agent, and client. A report includes the hook event, mode, and server time. Claude Code and Copilot's shared
+hook is shown under one label. The view also lists members with no observed hook. Use `synapse doctor` on
+their checkout to inspect local setup. A report older than 15 minutes is shown as having no recent activity.
+
 Run `synapse workspace add <repo>` on the host and restart the Hub to serve a new repository. Use
 `synapse workspace backup` to back up the workspace database, or `--db <path>` for a custom database path.
 The workspace manifest contains no keys. To bring in existing data, stop the standalone Hub, take a backup,
