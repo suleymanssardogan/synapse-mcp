@@ -442,6 +442,7 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
   app.get('/health', async () => ({
     status: 'ok',
     projectId,
+    wipReservation: true,
     privacyMode: privacy.getMode(),
     workflowProfile,
     timestamp: new Date().toISOString(),
@@ -705,6 +706,16 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
     });
 
     // ---- WIP Claims ----
+    api.post('/wip/reserve', async (req: AuthedRequest, reply) => {
+      const body = bindIdentity(req, ClaimWipBody.parse(req.body));
+      if (!ownsSession(req, body.sessionId)) return forbidden(reply, 'Session belongs to another member');
+      const result = storage.reserveWip({ ...body, projectId, intent: privacy.sanitizeText(body.intent), workflowProfile });
+      if (result.claim && result.created) {
+        events.emit('event', { type: 'wip.claimed', data: result.claim });
+      }
+      return result;
+    });
+
     api.post('/wip', async (req: AuthedRequest, reply) => {
       const body = bindIdentity(req, ClaimWipBody.parse(req.body));
       if (!ownsSession(req, body.sessionId)) return forbidden(reply, 'Session belongs to another member');

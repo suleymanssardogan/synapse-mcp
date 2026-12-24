@@ -15,9 +15,18 @@ separates server guarantees from behavior that participating agents must honor.
   lines never conflict.
 - `PUT /api/v1/wip/:id` replaces an active claim's files and functions and renews
   its lease without releasing it. Only the owner session may do this.
-- A conflict is a warning: the server persists the new active claim and returns
+- An advisory `POST /api/v1/wip` conflict is a warning. The server persists the new active claim and returns
   `conflicts`. The agent must stop editing, coordinate, and release its conflicting
   claim. A successful HTTP response alone is not permission to edit.
+- Strict hooks use `POST /api/v1/wip/reserve` with the same request body. The Hub
+  checks all paths and grants the reservation in one SQLite write transaction.
+  A rejection returns `claim: null` and the conflicting sessions, files or functions,
+  and lease expiry times. The request acquires no files. The same active scope can
+  be retried by its holding session without inserting a duplicate claim. The hook
+  waits for confirmation and blocks the covered edit when the Hub is unreachable.
+- Strict reservations coordinate sessions using the hook path. Advisory edits,
+  shell writes, manual edits and editors with disabled hooks can still touch reserved
+  paths. Use hooked edit tools and leave reservation acquisition to the strict hook.
 - Claims do not intercept filesystem writes, merge Git branches, transmit WIP
   source contents (function names are sent), or lock functions. Unregistered edits remain invisible.
 - Only the claimed owner session can release a claim through the normal API;
@@ -59,9 +68,8 @@ separates server guarantees from behavior that participating agents must honor.
 
 ## Compatibility
 
-No database format or API response shape changes are introduced. Existing
-warning-only conflicts, profile rules, valid-lease renewal and idempotency remain
-unchanged. Expired-lease resurrection is corrected: existing databases are lazily
+The strict reservation endpoint uses the existing database schema and leaves the
+advisory claim API compatible. Existing databases are lazily
 expired on heartbeat instead of renewed. Historical audit events remain intact;
 expiry adds an event using the existing schema. The schema-v1 fixture exercises
 the existing forward migration and subsequent heartbeat behavior.
@@ -87,6 +95,9 @@ are used. Normal shutdown/reopening does not establish power-loss/crash durabili
 | Check | Required observable result |
 | --- | --- |
 | Two simultaneous claims of the same path | One clean response, one conflict response; both claims persisted |
+| Two simultaneous strict hook edits of the same path | One reservation and one denial before write |
+| Strict edit includes a free path and a held path | No new reservation |
+| Strict hook loses Hub access | Denial before write, with a fresh reservation required after reconnect |
 | Script obeys conflict warning | One initial edit; losing script makes no edit |
 | Release and retry | New claim has zero conflicts |
 | Agent attempts approval | HTTP 403; proposal remains pending |
@@ -105,6 +116,15 @@ Use an owned fixture repository and two independently running coding agents with
 the same Hub, distinct session IDs and their normal IDE adapters. Give both a
 small change touching the same shared type and different consumers. A human
 reviewer retains the admin token. Record tool traces and diffs without secrets.
+
+Exercise Claude Code, Cursor, GitHub Copilot, Codex and Gemini CLI in turn as the
+challenger. On both checkouts run `synapse setup --strict --tools <client>` and
+check `synapse doctor --tools <client>`. Keep one agent session open holding the
+file. Ask the challenger to use its native edit tool on the same path. Check the
+challenger's diff and the Hub's active claims immediately after denial. Retry
+while it is held, then close the holder session and verify that the challenger
+can acquire it and write. Repeat with the Hub unavailable and after restart.
+Record client version, trust state, hook type, and observed outcomes for each run.
 
 Run the same task with and without Synapse, keeping task, model and starting
 revision fixed. Repeat before drawing performance conclusions. Record:

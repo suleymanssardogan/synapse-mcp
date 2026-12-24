@@ -58,6 +58,14 @@ export interface ClaimWipResult {
   conflicts: ConflictInfo[];
 }
 
+export type ReserveWipResult = (ClaimWipResult & {
+  created: boolean;
+  nearby: Array<Pick<WipClaim, 'memberId' | 'branch' | 'intent'> & { file: string }>;
+}) | {
+  claim: null;
+  conflicts: Array<ConflictInfo & { expiresAt: string }>;
+};
+
 export interface ReleaseWipInput {
   projectId: string;
   claimId: string;
@@ -269,6 +277,7 @@ export interface StoragePort extends GraphPort, TeamPort, InsightPort, WaitPort 
   listActiveSessions(projectId: string): AgentSession[];
 
   claimWip(input: ClaimWipInput): ClaimWipResult;
+  reserveWip(input: ClaimWipInput): ReserveWipResult;
   /** Replaces what an active claim covers and renews its lease, without ever releasing it. */
   updateWip(input: UpdateWipInput): ClaimWipResult;
   releaseWip(input: ReleaseWipInput): WipClaim;

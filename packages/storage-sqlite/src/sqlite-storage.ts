@@ -35,6 +35,7 @@ import {
   PulseData,
   RegisterSessionInput,
   ReleaseWipInput,
+  ReserveWipResult,
   ShareLessonInput,
   SharedLesson,
   StoragePort,
@@ -476,6 +477,16 @@ export class SqliteStorage implements StoragePort {
   }
 
   claimWip(input: ClaimWipInput): ClaimWipResult {
+    return this.acquireWip(input, false);
+  }
+
+  reserveWip(input: ClaimWipInput): ReserveWipResult {
+    return this.acquireWip(input, true);
+  }
+
+  private acquireWip(input: ClaimWipInput, reserve: false): ClaimWipResult;
+  private acquireWip(input: ClaimWipInput, reserve: true): ReserveWipResult;
+  private acquireWip(input: ClaimWipInput, reserve: boolean): ClaimWipResult | ReserveWipResult {
     const profile = input.workflowProfile ?? 'balanced';
     const policy = getWorkflowPolicy(profile);
     if (policy.requireStoryRefOnWip && !input.storyRef) {
@@ -492,7 +503,37 @@ export class SqliteStorage implements StoragePort {
     return this.withTransaction(() => {
       this.expireStaleWips(input.projectId);
       const symbols = normalizeSymbols(input.symbols, normalizedFiles);
-      const conflicts = this.findConflicts(input.projectId, input.sessionId, { files: normalizedFiles, symbols });
+      const active = this.listActiveWips(input.projectId);
+      const scope = { files: normalizedFiles, symbols };
+      const conflicts = this.findConflicts(input.sessionId, scope, active);
+      const nearby = reserve ? active.filter((wip) => wip.sessionId !== input.sessionId).flatMap((wip) =>
+        overlapsBetween(scope, wip).filter((overlap) => overlap.level === 'nearby').map(({ file }) => ({
+          file, memberId: wip.memberId, branch: wip.branch, intent: wip.intent,
+        })),
+      ) : [];
+      if (reserve) {
+        if (conflicts.length > 0) {
+          const deadlines = new Map(active.map((wip) => [wip.id, wip.expiresAt]));
+          return {
+            claim: null,
+            conflicts: conflicts.map((conflict) => ({ ...conflict, expiresAt: deadlines.get(conflict.conflictingClaimId)! })),
+          };
+        }
+        if (!this.getSessionOwner(input.projectId, input.sessionId)) {
+          this.registerSession({ ...input, role: 'developer' });
+        }
+        this.heartbeatSession(input.projectId, input.sessionId);
+        const existing = active.find((wip) =>
+          wip.sessionId === input.sessionId && wip.branch === input.branch
+          && wip.files.length === normalizedFiles.length && normalizedFiles.every((file) =>
+            wip.files.includes(file) && JSON.stringify(wip.symbols?.[file]) === JSON.stringify(symbols?.[file]),
+          ),
+        );
+        if (existing) {
+          const refreshed = this.listActiveWips(input.projectId).find((wip) => wip.id === existing.id);
+          if (refreshed) return { claim: refreshed, conflicts, nearby, created: false };
+        }
+      }
 
       const id = `wip_${randomUUID().slice(0, 10)}`;
       const updatedAt = nowIso();
@@ -558,7 +599,7 @@ export class SqliteStorage implements StoragePort {
         updatedAt,
         expiresAt,
       };
-      return { claim, conflicts };
+      return reserve ? { claim, conflicts, nearby, created: true } : { claim, conflicts };
     });
   }
 
@@ -585,7 +626,7 @@ export class SqliteStorage implements StoragePort {
         });
       }
 
-      const conflicts = this.findConflicts(input.projectId, input.sessionId, { files, symbols });
+      const conflicts = this.findConflicts(input.sessionId, { files, symbols }, this.listActiveWips(input.projectId));
       const updatedAt = nowIso();
       const expiresAt = addSecondsIso(Number(row.ttl_seconds));
       const version = current.version + 1;
@@ -629,11 +670,11 @@ export class SqliteStorage implements StoragePort {
 
   /** Conflicts occur across different sessions, even for one member running two agents. */
   private findConflicts(
-    projectId: string,
     sessionId: string,
     claim: Pick<WipClaim, 'files' | 'symbols'>,
+    active: WipClaim[],
   ): ConflictInfo[] {
-    return this.listActiveWips(projectId)
+    return active
       .filter((other) => other.sessionId !== sessionId)
       .flatMap((other) =>
         overlapsBetween(claim, other)

@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { PulseData, WipClaim, describeOverlap, overlapsBetween } from '@synapse-mcp/core';
+import { PulseData, ReserveWipResult, WipClaim, describeOverlap, overlapsBetween } from '@synapse-mcp/core';
 import { loadCredentials, loadSynapseConfig } from './commands.js';
 import { Change, HookAnswer, HookInput, HookTool, Verdict, answerFor, canAsk, readHookEvent } from './hook-events.js';
 import { HOOK_FILES, hasGuard } from './tools.js';
@@ -59,7 +59,8 @@ export async function connect(root: string) {
   };
 
   // A personal key names its owner. The shared key does not, so fall back to the bridge's default.
-  const who = await call<{ name: string }>('GET', '/me');
+  const who = await call<{ projectId: string; name: string }>('GET', '/me');
+  if (who.projectId !== cfg.projectId) throw new Error('Hub project differs from .synapse.json');
   const user = os.userInfo().username;
   const member = who.name === 'shared agent' ? (process.env.SYNAPSE_MEMBER_ID ?? user) : who.name;
   return { cfg, call, member, agentId: process.env.SYNAPSE_AGENT_ID ?? `agent-${user}` };
@@ -79,6 +80,7 @@ async function plannedSymbols(root: string, file: string, changes?: Change[]): P
     let after: string;
     if ('content' in change) after = change.content;
     else if (!before.includes(change.from)) return undefined;
+    else if (!change.all && before.indexOf(change.from) !== before.lastIndexOf(change.from)) return undefined;
     else if (change.all) after = before.replaceAll(change.from, () => change.to);
     else after = before.replace(change.from, () => change.to);
     const symbols = await symbolsBetween(file, before, after);
@@ -110,15 +112,59 @@ function alreadyRefused(root: string, key: string): boolean {
 }
 
 type Hub = Awaited<ReturnType<typeof connect>>;
+type PlannedEdit = { file: string; changes?: Change[] };
+
+async function reserve(hub: Hub, root: string, sessionId: string, edits: PlannedEdit[]): Promise<Verdict> {
+  const byFile = new Map<string, Change[] | undefined>();
+  for (const { file, changes } of edits) {
+    byFile.set(file, byFile.has(file) ? undefined : changes);
+  }
+  const files = [...byFile.keys()];
+  const entries = await Promise.all([...byFile].map(async ([file, changes]) =>
+    [file, await plannedSymbols(root, file, changes)] as const,
+  ));
+  const symbols = Object.fromEntries(entries.filter(([, names]) => names !== undefined));
+  const branch = currentBranch(root);
+  const result = await hub.call<ReserveWipResult>('POST', '/wip/reserve', {
+    sessionId,
+    memberId: hub.member,
+    agentId: hub.agentId,
+    branch,
+    files,
+    symbols,
+    intent: `Editing on ${branch}`,
+    storyRef: branch,
+    ttlSeconds: hub.cfg.defaultWipTtlSeconds,
+  });
+  if (result.claim) {
+    const notes = result.nearby.map(({ file, memberId, branch, intent }) =>
+      `Synapse: other functions in ${file} are being edited by ${memberId} on ${branch} ("${intent}").`,
+    );
+    return notes.length > 0 ? { kind: 'note', message: notes.join(' ') } : { kind: 'clear' };
+  }
+
+  await Promise.all(files.flatMap((file) => {
+    const holders = result.conflicts.filter((conflict) => conflict.file === file);
+    return holders.length ? [hub.call('POST', '/warnings', {
+      memberId: hub.member,
+      file,
+      holders: holders.map((holder) => holder.memberId),
+      symbols: symbols[file],
+    }).catch(() => undefined)] : [];
+  }));
+  const details = result.conflicts.map((conflict) =>
+    `${describeOverlap(conflict.file, conflict.symbols)} is held by ${conflict.memberId} on ${conflict.branch} (lease expires at ${conflict.expiresAt} unless renewed)`,
+  );
+  return { kind: 'deny', message: `Synapse: ${details.join('. ')}. Coordinate or run synapse wait <file> before retrying.` };
+}
 
 /** Looks for teammates in the files an edit is about to change. */
 async function check(
   hub: Hub,
   root: string,
   sessionId: string,
-  edits: Array<{ file: string; changes?: Change[] }>,
+  edits: PlannedEdit[],
   tool: HookTool,
-  strict: boolean,
 ): Promise<Verdict> {
   const pulse = await hub.call<PulseData>('GET', '/pulse');
   const describe = (wips: WipClaim[]) => wips.map((w) => `${w.memberId} on ${w.branch} ("${w.intent}")`).join('; ');
@@ -150,7 +196,6 @@ async function check(
 
   if (held.length === 0) return notes.length > 0 ? { kind: 'note', message: notes.join(' ') } : { kind: 'clear' };
   const message = `${held.join(' ')} Coordinate before changing it.`;
-  if (strict) return { kind: 'deny', message };
   if (canAsk(tool)) return { kind: 'ask', message };
   if (alreadyRefused(root, [sessionId, ...keys.sort()].join('|'))) return { kind: 'clear' };
   return {
@@ -197,7 +242,7 @@ function detectTool(input: HookInput): HookTool {
 
 /**
  * Runs one hook event and returns what to answer.
- * Before an edit it warns, after an edit it claims the file, at the end of a session it releases the claims.
+ * Strict hooks reserve before editing. Advisory hooks check before editing and claim afterwards.
  */
 export async function runHook(input: HookInput, opts: GuardOptions = {}): Promise<HookAnswer> {
   const tool = opts.tool ?? detectTool(input);
@@ -207,7 +252,7 @@ export async function runHook(input: HookInput, opts: GuardOptions = {}): Promis
   const cwd = event.cwd ?? process.cwd();
 
   // The edited file decides the project: the tool may have been started somewhere else.
-  const byRoot = new Map<string, Array<{ file: string; changes?: Change[] }>>();
+  const byRoot = new Map<string, PlannedEdit[]>();
   for (const edit of event.edits) {
     const target = path.resolve(cwd, edit.path);
     const root = findRepoRoot(path.dirname(target));
@@ -221,14 +266,25 @@ export async function runHook(input: HookInput, opts: GuardOptions = {}): Promis
   }
 
   const clear = () => (event.kind === 'before' ? answer({ kind: 'clear' }) : {});
-  if (!event.sessionId) return clear();
+  const strictBefore = opts.strict && event.kind === 'before' && byRoot.size > 0;
+  const deny = (message: string) => answer({ kind: 'deny', message: `Synapse: ${message}` });
+  if (!event.sessionId) return strictBefore ? deny('Cannot reserve an edit without a session ID.') : clear();
+  if (strictBefore && byRoot.size > 1) return deny('Edit one Synapse project at a time in strict mode.');
   const sessionId = `guard-${event.sessionId}`;
   for (const [root, edits] of byRoot) {
     // Cursor reads both files; its own one answers in a format it fully supports.
     if (!opts.tool && tool === 'cursor' && hasGuard(path.join(root, HOOK_FILES.cursor))) continue;
+    if (opts.strict && event.kind === 'after') continue;
+    if (strictBefore) {
+      try {
+        return answer(await reserve(await connect(root), root, sessionId, edits));
+      } catch {
+        return deny('The Hub could not confirm the edit reservation. Check synapse doctor and retry.');
+      }
+    }
     const hub = await connect(root);
     if (event.kind === 'before') {
-      const verdict = await check(hub, root, sessionId, edits, tool, Boolean(opts.strict));
+      const verdict = await check(hub, root, sessionId, edits, tool);
       if (verdict.kind !== 'clear') return answer(verdict);
     } else if (event.kind === 'after') {
       for (const file of new Set(edits.map((e) => e.file))) await claim(hub, root, sessionId, file);

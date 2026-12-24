@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { randomBytes } from 'node:crypto';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import {
   AuditEvent,
   CascadeDecisionEngine,
@@ -17,7 +19,9 @@ import {
 import { SqliteStorage } from '@synapse-mcp/storage-sqlite';
 import { createHubServer, notifierFromEnv, parseSummaryTime } from '@synapse-mcp/server';
 import { buildTeamPackage } from './package.js';
-import { IdeAdapter, generateMcpConfigSnippet, writeIdeAdapters } from './adapters.js';
+import { IdeAdapter, bridgeServer, generateMcpConfigSnippet, writeIdeAdapters } from './adapters.js';
+import { HookTool } from './hook-events.js';
+import { ToolCheck, checkToolSetup } from './tools.js';
 
 export function synapseHomeDir(): string {
   return process.env.SYNAPSE_HOME ?? path.join(os.homedir(), '.synapse');
@@ -337,8 +341,30 @@ export async function runAudit(cwd: string, limit = 25): Promise<AuditEvent[]> {
   return hubFetch<AuditEvent[]>(cfg, token, 'GET', `/api/v1/audit?limit=${limit}`);
 }
 
-export async function runDoctor(cwd: string): Promise<{ ok: boolean; checks: Array<{ name: string; pass: boolean; detail: string }> }> {
-  const checks: Array<{ name: string; pass: boolean; detail: string }> = [];
+async function checkMcpBridge(cwd: string, token: string): Promise<ToolCheck> {
+  const server = bridgeServer(cwd);
+  const client = new Client({ name: 'synapse-doctor', version: '0.1.0' });
+  // Only launch Synapse's bundled bridge. The configuration checks never execute commands from client files.
+  const transport = new StdioClientTransport({
+    ...server,
+    cwd,
+    env: { ...server.env, SYNAPSE_AGENT_TOKEN: token },
+    stderr: 'pipe',
+  });
+  try {
+    await client.connect(transport, { timeout: 2500 });
+    const { tools } = await client.listTools(undefined, { timeout: 2500 });
+    if (!tools.some((tool) => tool.name === 'get_sprint_pulse')) throw new Error('Synapse tools missing');
+    return { name: 'mcp-bridge', pass: true, detail: 'Local stdio handshake and tool discovery succeeded' };
+  } catch {
+    return { name: 'mcp-bridge', pass: false, detail: 'Local stdio handshake or tool discovery failed. Check your Node and Synapse installation.' };
+  } finally {
+    await transport.close();
+  }
+}
+
+export async function runDoctor(cwd: string, tools: readonly HookTool[] = []): Promise<{ ok: boolean; checks: ToolCheck[] }> {
+  const checks: ToolCheck[] = [];
 
   let cfg: SynapseConfig | undefined;
   try {
@@ -348,15 +374,14 @@ export async function runDoctor(cwd: string): Promise<{ ok: boolean; checks: Arr
     checks.push({ name: 'config', pass: false, detail: err instanceof Error ? err.message : String(err) });
   }
 
+  let token: string | undefined;
   if (cfg) {
-    const creds = loadCredentials(cfg.projectId);
-    checks.push({
-      name: 'credentials',
-      pass: Boolean(creds?.agentToken || process.env.SYNAPSE_AGENT_TOKEN),
-      detail: creds
-        ? `Credentials loaded from ${credentialsPath(cfg.projectId)} (admin=${Boolean(creds.adminToken)})`
-        : 'No local credentials file found (run synapse init)',
-    });
+    try {
+      token = resolveToken(cfg.projectId, 'agent');
+      checks.push({ name: 'credentials', pass: true, detail: 'An agent key is available' });
+    } catch {
+      checks.push({ name: 'credentials', pass: false, detail: 'Agent credentials are missing or invalid. Run synapse join or init.' });
+    }
   }
 
   const hasAgentsMd = fs.existsSync(path.join(cwd, 'AGENTS.md'));
@@ -366,14 +391,29 @@ export async function runDoctor(cwd: string): Promise<{ ok: boolean; checks: Arr
     detail: hasAgentsMd ? 'AGENTS.md present' : 'AGENTS.md missing (run synapse init)',
   });
 
+  const toolChecks = tools.flatMap((tool) => checkToolSetup(cwd, tool));
+  checks.push(...toolChecks);
   if (cfg) {
+    const hubUrl = cfg.hubUrl.replace(/\/+$/, '');
     try {
-      const res = await fetch(`${cfg.hubUrl.replace(/\/+$/, '')}/health`);
+      const res = await fetch(`${hubUrl}/health`, { signal: AbortSignal.timeout(2500) });
+      const health = res.ok ? await res.json() as { projectId?: string; wipReservation?: boolean } : undefined;
+      const sameProject = health?.projectId === cfg.projectId;
       checks.push({
         name: 'hub-health',
-        pass: res.ok,
-        detail: res.ok ? `Hub reachable at ${cfg.hubUrl}` : `Hub returned HTTP ${res.status}`,
+        pass: sameProject,
+        detail: sameProject ? 'Hub reachable for this project' : res.ok ? 'Hub project differs from .synapse.json' : `Hub returned HTTP ${res.status}`,
       });
+      if (sameProject && toolChecks.some((check) => check.name.endsWith('-hooks') && check.detail.includes('(strict)'))) {
+        const pass = health?.wipReservation === true;
+        checks.push({ name: 'hub-reservation', pass, detail: pass ? 'Hub supports strict edit reservations' : 'Upgrade the Hub before using strict hooks' });
+      }
+      if (token && sameProject) {
+        const auth = await fetch(`${hubUrl}/api/v1/me`, {
+          headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(2500),
+        }).catch(() => undefined);
+        checks.push({ name: 'hub-auth', pass: auth?.ok === true, detail: auth?.ok ? 'Hub accepted the agent key' : 'Could not authenticate with the agent key' });
+      }
     } catch {
       checks.push({
         name: 'hub-health',
@@ -383,5 +423,8 @@ export async function runDoctor(cwd: string): Promise<{ ok: boolean; checks: Arr
     }
   }
 
+  if (token && toolChecks.some((check) => check.pass && check.name.endsWith('-mcp'))) {
+    checks.push(await checkMcpBridge(cwd, token));
+  }
   return { ok: checks.every((c) => c.pass), checks };
 }

@@ -313,8 +313,9 @@ program
 program
   .command('doctor')
   .description('Run configuration, harness rule, and hub connectivity diagnostics')
-  .action(async () => {
-    const report = await runDoctor(process.cwd());
+  .option('--tools <list>', `Comma-separated: ${TOOLS.join(',')}, or all (default: the ones found here)`)
+  .action(async (opts) => {
+    const report = await runDoctor(findRepoRoot(process.cwd()) ?? process.cwd(), parseTools(opts.tools));
     for (const c of report.checks) {
       console.log(`${c.pass ? '[OK]' : '[FAIL]'} ${c.name}: ${c.detail}`);
     }

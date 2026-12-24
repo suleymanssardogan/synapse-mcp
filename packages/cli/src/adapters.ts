@@ -28,7 +28,7 @@ export function renderCanonicalHarnessRules(opts: HarnessRuleOptions): string {
 
 ## Mandatory Session & Coordination Protocol
 1. **Start of Session:** Call \`resume_session\` (or \`get_sprint_pulse\`) with \`verbosity: "compact"\` before modifying shared files.
-2. **Before Editing Files:** Call \`claim_wip\` with the files you intend to modify. If \`conflicts\` is non-empty, stop and coordinate before overwriting another session's work, or call \`wait_for_file\` and do something else until it is free.
+2. **Before Editing Files:** For edits covered by a Synapse strict hook, use the client's hooked edit tool so the hook can reserve the files. For other edits, call \`claim_wip\` with the files you intend to modify. If the hook blocks the edit or \`conflicts\` is non-empty, stop and coordinate or call \`wait_for_file\` and do something else until it is free.
 3. **Blast Radius Check:** Before refactoring shared APIs or schemas, call \`query_impact\` to inspect connected decisions, contracts, and lessons in the Graph Brain.
 4. **Progressive Disclosure:** Never dump full history into context. Use \`get_sprint_pulse(verbosity="compact")\` and fetch specific items with \`get_context_detail(kind, id)\`.
 5. **A2A Handoffs:** When finishing work that another role/agent depends on, call \`send_agent_handoff\` with a concrete Definition of Done (\`dodChecklist\`).
