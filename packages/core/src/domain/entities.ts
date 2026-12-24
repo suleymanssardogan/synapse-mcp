@@ -65,10 +65,16 @@ export const DecisionEngineConfigSchema = z.object({
 });
 export type DecisionEngineConfig = z.infer<typeof DecisionEngineConfigSchema>;
 
+export const WorkspaceIdSchema = z.uuid();
+export const RepoIdSchema = z.string().max(64).regex(/^[a-z0-9]+(?:[._-][a-z0-9]+)*$/);
+export const WorkspaceReposSchema = z.array(RepoIdSchema).min(1).max(50)
+  .refine((repos) => new Set(repos).size === repos.length, 'Repository IDs must be unique');
+
 // Committable project config. Contains NO secrets; tokens live in credentials outside the repo.
 export const SynapseConfigSchema = z.object({
   schemaVersion: z.literal(1).default(1),
   projectId: z.string().min(1).max(128),
+  workspaceId: WorkspaceIdSchema.optional(),
   hubUrl: z.string().url().default('http://127.0.0.1:4747'),
   privacyMode: PrivacyModeSchema.default('metadata-only'),
   workflowProfile: WorkflowProfileSchema.default('balanced'),
@@ -193,6 +199,7 @@ export type DodItem = z.infer<typeof DodItemSchema>;
 export const AgentHandoffSchema = z.object({
   id: z.string().min(1),
   projectId: z.string().min(1),
+  fromProjectId: RepoIdSchema.optional(),
   sprintId: z.string().min(1).default('sprint-1'),
   storyRef: z.string().max(64).optional(),
   fromAgent: z.string().min(1),

@@ -235,4 +235,5 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
   { version: 3, sql: MIGRATION_003_MEMBERS },
   { version: 4, sql: MIGRATION_004_WIP_SYMBOLS },
   { version: 5, sql: MIGRATION_005_WAITS },
+  { version: 6, sql: 'ALTER TABLE handoffs ADD COLUMN from_project_id TEXT;' },
 ];

@@ -120,9 +120,10 @@ export function createSynapseMcpServer(bridge: BridgeService): McpServer {
 
   server.tool(
     'send_agent_handoff',
-    'Send an A2A task/context handoff to another role or specific agent with a Definition of Done (DoD) checklist.',
+    'Send a task handoff with a Definition of Done checklist. Use toRepo to send it to another repository in the workspace.',
     {
       toRole: z.string().min(1),
+      toRepo: z.string().optional().describe('Destination workspace repository ID. Related paths are relative to this repository.'),
       toAgentId: z.string().optional(),
       title: z.string().min(1).max(200),
       summary: z.string().min(1).max(2000),

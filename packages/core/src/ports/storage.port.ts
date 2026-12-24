@@ -110,6 +110,7 @@ export interface ProposeContractInput {
 
 export interface CreateHandoffInput {
   projectId: string;
+  fromProjectId?: string;
   sprintId?: string;
   storyRef?: string;
   fromAgent: string;
@@ -272,6 +273,9 @@ export interface InsightPort {
 }
 
 export interface StoragePort extends GraphPort, TeamPort, InsightPort, WaitPort {
+  /** Assigns this database to one workspace. Reopening it for that workspace is idempotent. */
+  bindWorkspace(workspaceId: string): void;
+  getWorkspaceId(): string | undefined;
   registerSession(input: RegisterSessionInput): AgentSession;
   heartbeatSession(projectId: string, sessionId: string, lastSeenSeq?: number, ttlSeconds?: number): AgentSession;
   listActiveSessions(projectId: string): AgentSession[];

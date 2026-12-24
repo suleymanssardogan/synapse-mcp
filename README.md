@@ -150,6 +150,46 @@ approval requests (admin key only), handoffs, team memory and the audit log.
 - The hub speaks plain HTTP. Use it only on a trusted network or a private VPN such as
   Tailscale. Do not expose it to the internet.
 
+## Multi-repository workspace
+
+A workspace runs one Hub, one membership list, and one dashboard for several Git repositories.
+Each checkout belongs to a registered repository. Claims, wait lists, approvals, and project memory
+stay scoped to that repository, so `src/index.ts` in `api` and `web` can be edited independently.
+
+On the host, from a directory for the workspace manifest:
+
+```bash
+synapse workspace init "Product engineering" --repos api,web,mobile --hub-url http://192.168.1.20:4747
+synapse workspace start --host 0.0.0.0
+# In another terminal, from the same manifest directory
+synapse workspace invite ayse
+```
+
+Each teammate redeems one invite for the workspace. In each checkout, they then connect the checkout
+to its repository ID. The host can run `connect` with the workspace key created by `init`.
+
+```bash
+synapse workspace join http://192.168.1.20:4747 <code>
+synapse workspace list http://192.168.1.20:4747
+cd /path/to/web
+synapse workspace connect http://192.168.1.20:4747 web --strict
+synapse doctor
+```
+
+Open the Hub URL and sign in with the key in `~/.synapse/workspaces`. The **Now** view shows active claims,
+overlaps, and pending approvals across repositories. Select a repository for its live activity, approvals,
+handoffs, and memory. Revoking a teammate's key applies across the workspace.
+
+To hand an API change to a client team, call `send_agent_handoff` from the `api` checkout with `toRepo: "web"`,
+a summary of the change, and a Definition of Done. `relatedFiles` refer to paths in `web`. The task appears in
+the destination's Handoffs view and MCP pulse with `api` as the source. Omit `toRepo` for an ordinary local handoff.
+
+Run `synapse workspace add <repo>` on the host and restart the Hub to serve a new repository. Use
+`synapse workspace backup` to back up the workspace database, or `--db <path>` for a custom database path.
+The workspace manifest contains no keys. To bring in existing data, stop the standalone Hub, take a backup,
+include its existing project ID in `--repos`, and start the workspace with `--db /path/to/backup.db`. Have the
+team redeem fresh workspace invites and connect each checkout. Standalone `synapse hub start` still serves one project.
+
 ## Monorepo Architecture
 
 | Package | Responsibility |

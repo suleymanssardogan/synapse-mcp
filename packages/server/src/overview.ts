@@ -28,18 +28,12 @@ export interface Overview extends PulseData {
 }
 
 /** Everything the dashboard draws, in one consistent read. */
-export function buildOverview(
-  storage: StoragePort,
-  projectId: string,
-  workflowProfile: WorkflowProfile,
-): Overview {
-  const pulse = storage.getPulse(projectId);
-
+export function findFileConflicts(activeWips: WipClaim[]): FileConflict[] {
   // A conflict is one file where two different people or agents touch the same function.
   const byFile = new Map<string, { claims: Map<string, WipClaim>; symbols: Set<string> }>();
-  pulse.activeWips.forEach((a, i) => {
-    for (const b of pulse.activeWips.slice(i + 1)) {
-      if (a.memberId === b.memberId && a.agentId === b.agentId) continue;
+  activeWips.forEach((a, i) => {
+    for (const b of activeWips.slice(i + 1)) {
+      if (a.sessionId === b.sessionId) continue;
       for (const o of overlapsBetween(a, b).filter((o) => o.level === 'same')) {
         const entry = byFile.get(o.file) ?? { claims: new Map(), symbols: new Set() };
         entry.claims.set(a.id, a).set(b.id, b);
@@ -48,20 +42,28 @@ export function buildOverview(
       }
     }
   });
-  const conflicts = [...byFile].map(([file, { claims, symbols }]) => ({
+  return [...byFile].map(([file, { claims, symbols }]) => ({
     file,
     symbols: [...symbols],
     claimIds: [...claims.keys()],
     members: [...new Set([...claims.values()].map((w) => w.memberId))],
   }));
+}
 
+export function buildOverview(
+  storage: StoragePort,
+  projectId: string,
+  workflowProfile: WorkflowProfile,
+  membershipScope = projectId,
+): Overview {
+  const pulse = storage.getPulse(projectId);
   return {
     ...pulse,
     projectId,
     workflowProfile,
-    members: storage.listMembers(projectId),
+    members: storage.listMembers(membershipScope),
     stats: storage.getStats(projectId),
-    conflicts,
+    conflicts: findFileConflicts(pulse.activeWips),
     waits: storage.listWaits(projectId),
     memory: storage.queryContext(projectId, '', 30),
   };

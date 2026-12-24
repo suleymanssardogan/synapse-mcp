@@ -15,6 +15,7 @@ import {
   SynapseCredentials,
   SynapseCredentialsSchema,
   WorkflowProfile,
+  WorkspaceIdSchema,
 } from '@synapse-mcp/core';
 import { SqliteStorage } from '@synapse-mcp/storage-sqlite';
 import { createHubServer, notifierFromEnv, parseSummaryTime } from '@synapse-mcp/server';
@@ -27,20 +28,21 @@ export function synapseHomeDir(): string {
   return process.env.SYNAPSE_HOME ?? path.join(os.homedir(), '.synapse');
 }
 
-export function credentialsPath(projectId: string): string {
+export function credentialsPath(projectId: string, workspaceId?: string): string {
+  if (workspaceId) return path.join(synapseHomeDir(), 'workspaces', `${WorkspaceIdSchema.parse(workspaceId)}.json`);
   const safeId = projectId.replace(/[^a-zA-Z0-9._-]/g, '_');
   return path.join(synapseHomeDir(), 'credentials', `${safeId}.json`);
 }
 
-export function loadCredentials(projectId: string): SynapseCredentials | undefined {
-  const credFile = credentialsPath(projectId);
+export function loadCredentials(projectId: string, workspaceId?: string): SynapseCredentials | undefined {
+  const credFile = credentialsPath(projectId, workspaceId);
   if (!fs.existsSync(credFile)) return undefined;
   return SynapseCredentialsSchema.parse(JSON.parse(fs.readFileSync(credFile, 'utf8')));
 }
 
-export function saveCredentials(projectId: string, creds: SynapseCredentials): string {
+export function saveCredentials(projectId: string, creds: SynapseCredentials, workspaceId?: string): string {
   const parsed = SynapseCredentialsSchema.parse(creds);
-  const credFile = credentialsPath(projectId);
+  const credFile = credentialsPath(projectId, workspaceId);
   fs.mkdirSync(path.dirname(credFile), { recursive: true, mode: 0o700 });
   fs.writeFileSync(credFile, `${JSON.stringify(parsed, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
   fs.chmodSync(credFile, 0o600);
@@ -55,7 +57,7 @@ export function loadSynapseConfig(cwd: string): SynapseConfig {
   return SynapseConfigSchema.parse(JSON.parse(fs.readFileSync(cfgPath, 'utf8')));
 }
 
-function ensureGitignoreEntry(cwd: string, entry: string): void {
+export function ensureGitignoreEntry(cwd: string, entry: string): void {
   const gitignorePath = path.join(cwd, '.gitignore');
   const existing = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, 'utf8') : '';
   const lines = existing.split(/\r?\n/);
@@ -66,8 +68,8 @@ function ensureGitignoreEntry(cwd: string, entry: string): void {
   fs.writeFileSync(gitignorePath, `${existing}${prefix}${entry}\n`, 'utf8');
 }
 
-function resolveToken(projectId: string, requiredRole: 'agent' | 'admin'): string {
-  const creds = loadCredentials(projectId);
+export function resolveToken({ projectId, workspaceId }: Pick<SynapseConfig, 'projectId' | 'workspaceId'>, requiredRole: 'agent' | 'admin'): string {
+  const creds = loadCredentials(projectId, workspaceId);
   if (requiredRole === 'admin') {
     const token = process.env.SYNAPSE_ADMIN_TOKEN ?? creds?.adminToken;
     if (!token) {
@@ -146,13 +148,6 @@ export function runInit(opts: InitOptions): {
     defaultWipTtlSeconds: 1800,
   });
 
-  // Committable config contains NO secrets
-  const configPath = path.join(opts.cwd, '.synapse.json');
-  fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
-
-  // Keep local session/state/db files out of git automatically
-  ensureGitignoreEntry(opts.cwd, '.synapse/');
-
   // Store tokens outside the repo with 0600 permissions
   const existingCreds = loadCredentials(projectId);
   const joiningWithAgentOnly = Boolean(opts.agentToken && !opts.adminToken);
@@ -163,22 +158,28 @@ export function runInit(opts: InitOptions): {
       : (opts.adminToken ?? existingCreds?.adminToken ?? `syn_ad_${randomBytes(16).toString('hex')}`),
   };
   const credentialsFile = saveCredentials(projectId, creds);
+  return { ...configureProject(opts.cwd, config, opts.adapters), credentialsFile };
+}
 
-  const adapters = opts.adapters ?? ['agents-md', 'cursor', 'claude', 'copilot'];
-  const writtenAdapters = writeIdeAdapters(opts.cwd, adapters, {
+export function configureProject(cwd: string, config: SynapseConfig, adapters: IdeAdapter[] = ['agents-md', 'cursor', 'claude', 'copilot']) {
+  const configPath = path.join(cwd, '.synapse.json');
+  fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
+  ensureGitignoreEntry(cwd, '.synapse/');
+  const writtenAdapters = writeIdeAdapters(cwd, adapters, {
     projectId: config.projectId,
+    workspace: Boolean(config.workspaceId),
     workflowProfile: config.workflowProfile,
     privacyMode: config.privacyMode,
   });
 
-  const mcpConfig = generateMcpConfigSnippet(opts.cwd);
-  return { configPath, credentialsFile, writtenAdapters, mcpConfig };
+  return { configPath, writtenAdapters, mcpConfig: generateMcpConfigSnippet(cwd) };
 }
 
 export async function runHubStart(opts: { cwd: string; host?: string; port?: number; dbPath?: string }) {
   const cfg = loadSynapseConfig(opts.cwd);
-  const agentToken = resolveToken(cfg.projectId, 'agent');
-  const adminToken = resolveToken(cfg.projectId, 'admin');
+  if (cfg.workspaceId) throw new Error('Start the workspace Hub from its host directory with synapse workspace start.');
+  const agentToken = resolveToken(cfg, 'agent');
+  const adminToken = resolveToken(cfg, 'admin');
 
   const synDir = path.join(opts.cwd, '.synapse');
   fs.mkdirSync(synDir, { recursive: true });
@@ -223,9 +224,10 @@ export async function runHubStart(opts: { cwd: string; host?: string; port?: num
 
 export async function runInvite(cwd: string, name: string, publicUrl?: string) {
   const cfg = loadSynapseConfig(cwd);
+  if (cfg.workspaceId) throw new Error('Create the invite with synapse workspace invite or from the workspace dashboard.');
   const res = await hubFetch<{ code: string; expiresAt: string; name: string }>(
     cfg,
-    resolveToken(cfg.projectId, 'admin'),
+    resolveToken(cfg, 'admin'),
     'POST',
     '/api/v1/invites',
     { name },
@@ -260,7 +262,9 @@ export async function runJoin(opts: { cwd: string; url: string; code: string; ad
   // Redeeming spends the single-use code and saves the member, so refuse before that.
   const health = await fetch(`${hubUrl}/health`);
   if (!health.ok) throw new Error(`Join failed: ${hubUrl}/health returned HTTP ${health.status}. Your invite code was not used.`);
-  assertNotAdminMachine(((await health.json()) as { projectId: string }).projectId);
+  const hub = await health.json() as { projectId: string; workspaceId?: string };
+  if (hub.workspaceId) throw new Error('Use synapse workspace join for this Hub. Your invite code was not used.');
+  assertNotAdminMachine(hub.projectId);
 
   const res = await fetch(`${hubUrl}/api/v1/join`, {
     method: 'POST',
@@ -292,11 +296,11 @@ export async function runJoin(opts: { cwd: string; url: string; code: string; ad
 }
 
 /** Writes a consistent copy of the hub database, safe to run while the hub is up. */
-export function runBackup(cwd: string, file?: string): string {
-  const db = path.join(cwd, '.synapse', 'hub.db');
+export function runBackup(cwd: string, file?: string, db = path.join(cwd, '.synapse', 'hub.db')): string {
   if (!fs.existsSync(db)) throw new Error(`No hub database at ${db}. Run this where the hub runs.`);
   const target = path.resolve(cwd, file ?? `.synapse/backup-${new Date().toISOString().replace(/[:.]/g, '-')}.db`);
   if (fs.existsSync(target)) throw new Error(`${target} already exists`);
+  if (!file) fs.mkdirSync(path.dirname(target), { recursive: true });
   const storage = new SqliteStorage(db);
   try {
     storage.backupTo(target);
@@ -308,12 +312,12 @@ export function runBackup(cwd: string, file?: string): string {
 
 export async function runSummary(cwd: string): Promise<string> {
   const cfg = loadSynapseConfig(cwd);
-  return (await hubFetch<{ text: string }>(cfg, resolveToken(cfg.projectId, 'agent'), 'GET', '/api/v1/summary')).text;
+  return (await hubFetch<{ text: string }>(cfg, resolveToken(cfg, 'agent'), 'GET', '/api/v1/summary')).text;
 }
 
 export async function runStatus(cwd: string): Promise<PulseData> {
   const cfg = loadSynapseConfig(cwd);
-  const token = resolveToken(cfg.projectId, 'agent');
+  const token = resolveToken(cfg, 'agent');
   return hubFetch<PulseData>(cfg, token, 'GET', '/api/v1/pulse?sinceSeq=0');
 }
 
@@ -326,7 +330,7 @@ export async function runApproval(opts: {
   reason?: string;
 }): Promise<unknown> {
   const cfg = loadSynapseConfig(opts.cwd);
-  const adminToken = resolveToken(cfg.projectId, 'admin');
+  const adminToken = resolveToken(cfg, 'admin');
   return hubFetch(cfg, adminToken, 'POST', `/api/v1/approvals/${opts.targetId}/decide`, {
     targetKind: opts.targetKind,
     decision: opts.decision,
@@ -337,7 +341,7 @@ export async function runApproval(opts: {
 
 export async function runAudit(cwd: string, limit = 25): Promise<AuditEvent[]> {
   const cfg = loadSynapseConfig(cwd);
-  const token = resolveToken(cfg.projectId, 'agent');
+  const token = resolveToken(cfg, 'agent');
   return hubFetch<AuditEvent[]>(cfg, token, 'GET', `/api/v1/audit?limit=${limit}`);
 }
 
@@ -377,7 +381,7 @@ export async function runDoctor(cwd: string, tools: readonly HookTool[] = []): P
   let token: string | undefined;
   if (cfg) {
     try {
-      token = resolveToken(cfg.projectId, 'agent');
+      token = resolveToken(cfg, 'agent');
       checks.push({ name: 'credentials', pass: true, detail: 'An agent key is available' });
     } catch {
       checks.push({ name: 'credentials', pass: false, detail: 'Agent credentials are missing or invalid. Run synapse join or init.' });
@@ -397,8 +401,8 @@ export async function runDoctor(cwd: string, tools: readonly HookTool[] = []): P
     const hubUrl = cfg.hubUrl.replace(/\/+$/, '');
     try {
       const res = await fetch(`${hubUrl}/health`, { signal: AbortSignal.timeout(2500) });
-      const health = res.ok ? await res.json() as { projectId?: string; wipReservation?: boolean } : undefined;
-      const sameProject = health?.projectId === cfg.projectId;
+      const health = res.ok ? await res.json() as { projectId?: string; workspaceId?: string; wipReservation?: boolean } : undefined;
+      const sameProject = health?.projectId === cfg.projectId && health?.workspaceId === cfg.workspaceId;
       checks.push({
         name: 'hub-health',
         pass: sameProject,

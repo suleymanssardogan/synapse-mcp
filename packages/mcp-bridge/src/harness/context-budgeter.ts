@@ -41,6 +41,7 @@ export class ContextBudgeter {
         })),
         openHandoffs: pulse.openHandoffs.map((h) => ({
           id: h.id,
+          fromProjectId: h.fromProjectId,
           to: h.toAgentId ?? h.toRole,
           title: h.title,
           status: h.status,
@@ -71,6 +72,7 @@ export class ContextBudgeter {
         pendingApprovals: pulse.pendingApprovals,
         openHandoffs: pulse.openHandoffs.map((h) => ({
           id: h.id,
+          fromProjectId: h.fromProjectId,
           fromAgent: h.fromAgent,
           toRole: h.toRole,
           toAgentId: h.toAgentId,
@@ -125,6 +127,7 @@ export class ContextBudgeter {
         })),
         handoffs: result.handoffs.map((h) => ({
           id: h.id,
+          fromProjectId: h.fromProjectId,
           title: h.title,
           to: h.toAgentId ?? h.toRole,
           status: h.status,

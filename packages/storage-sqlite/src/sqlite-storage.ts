@@ -92,6 +92,18 @@ export class SqliteStorage implements StoragePort {
     this.runMigrations();
   }
 
+  bindWorkspace(workspaceId: string): void {
+    this.withTransaction(() => {
+      const owner = this.getWorkspaceId();
+      if (owner && owner !== workspaceId) throw new Error('This database belongs to another workspace');
+      if (!owner) this.setHubState(':workspace', 'owner', workspaceId);
+    });
+  }
+
+  getWorkspaceId(): string | undefined {
+    return this.getHubState(':workspace', 'owner');
+  }
+
   private runMigrations(): void {
     this.db.exec(
       'CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)',
@@ -1094,7 +1106,8 @@ export class SqliteStorage implements StoragePort {
 
   createHandoff(input: CreateHandoffInput): AgentHandoff {
     return this.withTransaction(() => {
-      const existingId = this.lookupIdempotency(input.projectId, 'handoff', input.idempotencyKey);
+      const kind = input.fromProjectId ? `handoff:${input.fromProjectId}` : 'handoff';
+      const existingId = this.lookupIdempotency(input.projectId, kind, input.idempotencyKey);
       if (existingId) {
         const existing = this.getHandoff(input.projectId, existingId);
         if (existing) return existing;
@@ -1114,15 +1127,15 @@ export class SqliteStorage implements StoragePort {
         action: 'handoff.created',
         targetKind: 'handoff',
         targetId: id,
-        payload: { toRole: input.toRole, toAgentId: input.toAgentId, title: input.title },
+        payload: { toRole: input.toRole, toAgentId: input.toAgentId, title: input.title, fromProjectId: input.fromProjectId },
         summary: `Handoff "${input.title}" from ${input.fromAgent} -> ${input.toAgentId ?? input.toRole}`,
       });
 
       this.db
         .prepare(
           `INSERT INTO handoffs
-           (id, project_id, sprint_id, story_ref, from_agent, from_member_id, to_role, to_agent_id, title, summary, snippet, related_files_json, dod_checklist_json, status, version, seq, idempotency_key, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 1, ?, ?, ?, ?)`,
+           (id, project_id, sprint_id, story_ref, from_agent, from_member_id, to_role, to_agent_id, title, summary, snippet, related_files_json, dod_checklist_json, status, version, seq, idempotency_key, created_at, updated_at, from_project_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 1, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -1142,9 +1155,10 @@ export class SqliteStorage implements StoragePort {
           input.idempotencyKey ?? null,
           now,
           now,
+          input.fromProjectId ?? null,
         );
 
-      this.saveIdempotency(input.projectId, 'handoff', input.idempotencyKey, id);
+      this.saveIdempotency(input.projectId, kind, input.idempotencyKey, id);
 
       const hofNode = this.upsertGraphNodeInternal({
         projectId: input.projectId,
@@ -1162,6 +1176,7 @@ export class SqliteStorage implements StoragePort {
       return {
         id,
         projectId: input.projectId,
+        fromProjectId: input.fromProjectId,
         sprintId,
         storyRef: input.storyRef,
         fromAgent: input.fromAgent,
@@ -1973,6 +1988,7 @@ export class SqliteStorage implements StoragePort {
     return {
       id: String(r.id),
       projectId: String(r.project_id),
+      fromProjectId: r.from_project_id ? String(r.from_project_id) : undefined,
       sprintId: String(r.sprint_id),
       storyRef: r.story_ref ? String(r.story_ref) : undefined,
       fromAgent: String(r.from_agent),

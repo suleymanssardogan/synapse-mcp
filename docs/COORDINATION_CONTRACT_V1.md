@@ -40,6 +40,16 @@ separates server guarantees from behavior that participating agents must honor.
 - Heartbeat, claim and pulse operations perform lazy expiry; there is no promise
   of a background reaper running at the exact expiry instant.
 
+## Workspace boundaries
+
+- A workspace owns its database, membership list and repository registry. Repo IDs come from the host manifest.
+  A valid member key works across the registered repositories and revocation applies to all of them.
+- Routes under `/repos/<repo>` use that repository's project partition. Claims, waits, events and governance
+  are independent of paths with the same name in another repository.
+- `POST /repos/<repo>/api/v1/handoffs` accepts `toRepo` for another registered repository. The Hub records the
+  path's repo as `fromProjectId` and stores the task in the destination. Its relative file paths and graph
+  links belong to the destination. Retry deduplication is scoped by source and destination repo.
+
 ## Approval and handoff
 
 - Workflow profiles determine which proposals require approval. In `balanced`,
