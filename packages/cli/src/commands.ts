@@ -15,7 +15,8 @@ import {
   WorkflowProfile,
 } from '@synapse-mcp/core';
 import { SqliteStorage } from '@synapse-mcp/storage-sqlite';
-import { createHubServer, notifierFromEnv } from '@synapse-mcp/server';
+import { createHubServer, notifierFromEnv, parseSummaryTime } from '@synapse-mcp/server';
+import { buildTeamPackage } from './package.js';
 import { IdeAdapter, generateMcpConfigSnippet, writeIdeAdapters } from './adapters.js';
 
 export function synapseHomeDir(): string {
@@ -203,12 +204,16 @@ export async function runHubStart(opts: { cwd: string; host?: string; port?: num
     decisionEngine,
     logger: true,
     notify: notifierFromEnv(),
+    dailySummaryAt: parseSummaryTime(process.env.SYNAPSE_DAILY_SUMMARY),
+    teamPackage: buildTeamPackage,
   });
 
   const url = new URL(cfg.hubUrl);
   const host = opts.host ?? url.hostname;
   const port = opts.port ?? (url.port ? Number.parseInt(url.port, 10) : 4747);
   await app.listen({ host, port });
+  // Build the package now, so the first teammate does not wait for it.
+  void app.inject({ method: 'HEAD', url: '/synapse.tgz' });
   return { app, storage, host, port };
 }
 
@@ -223,8 +228,13 @@ export async function runInvite(cwd: string, name: string, publicUrl?: string) {
   );
   const url = (publicUrl ?? cfg.hubUrl).replace(/\/+$/, '');
   const args = `join ${url} ${res.code}`;
+  const offersPackage = await fetch(`${cfg.hubUrl.replace(/\/+$/, '')}/synapse.tgz`, { method: 'HEAD' })
+    .then((r) => r.ok)
+    .catch(() => false);
   return {
     ...res,
+    /** Installs and joins in one go. Missing when the hub cannot provide the package. */
+    installCommand: offersPackage ? `npm install -g ${url}/synapse.tgz && synapse ${args}` : undefined,
     /** For teammates who installed the pack:team tarball, which provides `synapse`. */
     command: `synapse ${args}`,
     /** For teammates who cloned and built the repo, which does not. */
@@ -290,6 +300,11 @@ export function runBackup(cwd: string, file?: string): string {
     storage.close();
   }
   return target;
+}
+
+export async function runSummary(cwd: string): Promise<string> {
+  const cfg = loadSynapseConfig(cwd);
+  return (await hubFetch<{ text: string }>(cfg, resolveToken(cfg.projectId, 'agent'), 'GET', '/api/v1/summary')).text;
 }
 
 export async function runStatus(cwd: string): Promise<PulseData> {

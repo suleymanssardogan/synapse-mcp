@@ -214,14 +214,56 @@ export interface TeamStats {
   averageWaitMinutes: number;
 }
 
+/** Someone who wants to know when a file is no longer held by a teammate. */
+export interface FileWait {
+  file: string;
+  memberId: string;
+  /** The functions they need. Missing means the whole file. */
+  symbols?: string[];
+  createdAt: string;
+  /** Set once the file is free and the person has been told. */
+  notifiedAt?: string;
+}
+
+export interface FreedFile {
+  file: string;
+  /** Everyone who was waiting for it. */
+  waiting: string[];
+  /** How the last claim ended. */
+  last?: { memberId: string; branch: string; expired: boolean };
+}
+
+export interface WaitPort {
+  /** Active claims by teammates that stand in the way of this file. */
+  listHolders(projectId: string, memberId: string, file: string, symbols?: string[]): WipClaim[];
+  addWait(projectId: string, memberId: string, file: string, symbols?: string[]): void;
+  removeWait(projectId: string, memberId: string, file: string): boolean;
+  listWaits(projectId: string, memberId?: string): FileWait[];
+  /** Returns the files that have now been free for `graceMs`. Each wait is returned once. */
+  sweepWaits(projectId: string, graceMs: number): FreedFile[];
+}
+
+/** What the team did in a period, without any code. */
+export interface TeamActivity {
+  members: Array<{ memberId: string; files: string[]; branches: string[] }>;
+  warnings: number;
+  approved: number;
+  rejected: number;
+  lessons: number;
+}
+
 export interface InsightPort {
+  getActivity(projectId: string, sinceIso: string): TeamActivity;
+  /** Small values the hub must remember across restarts. */
+  getHubState(projectId: string, key: string): string | undefined;
+  setHubState(projectId: string, key: string, value: string): void;
   recordWarning(projectId: string, memberId: string, file: string, holders: string[]): void;
   getStats(projectId: string): TeamStats;
   exportAudit(projectId: string): AuditEvent[];
   backupTo(file: string): void;
 }
 
-export interface StoragePort extends GraphPort, TeamPort, InsightPort {
+export interface StoragePort extends GraphPort, TeamPort, InsightPort, WaitPort {
   registerSession(input: RegisterSessionInput): AgentSession;
   heartbeatSession(projectId: string, sessionId: string, lastSeenSeq?: number, ttlSeconds?: number): AgentSession;
   listActiveSessions(projectId: string): AgentSession[];

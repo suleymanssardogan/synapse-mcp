@@ -5,7 +5,8 @@ import { connect, currentBranch } from './guard.js';
 import { forkPoint, pendingSymbols } from './symbols.js';
 
 /** Files Synapse itself writes; every member has them, so they are never a real overlap. */
-const OWN_FILES = /^(\.synapse|\.claude\/|\.cursor\/|AGENTS\.md$|CLAUDE\.md$|\.github\/copilot-instructions\.md$)/;
+const OWN_FILES =
+  /^(\.synapse|\.claude\/|\.cursor\/|\.codex\/|\.gemini\/|\.mcp\.json$|\.vscode\/mcp\.json$|AGENTS\.md$|CLAUDE\.md$|\.github\/copilot-instructions\.md$)/;
 
 function git(root: string, args: string[]): string[] {
   try {

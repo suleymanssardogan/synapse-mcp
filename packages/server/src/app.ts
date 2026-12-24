@@ -1,10 +1,12 @@
 import Fastify, { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { timingSafeEqual } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { z } from 'zod';
 import { registerDashboard } from './dashboard.js';
 import { buildOverview } from './overview.js';
-import { Notify } from './notify.js';
+import { buildSummary, dueSummary } from './summary.js';
+import { Notify, describeFreed } from './notify.js';
 import {
   ActorRole,
   AgentHandoff,
@@ -22,6 +24,7 @@ import {
   WorkflowProfile,
   WorkflowProfileSchema,
   describeOverlap,
+  normalizeRepoPath,
 } from '@synapse-mcp/core';
 
 export interface HubServerOptions {
@@ -38,6 +41,14 @@ export interface HubServerOptions {
   logger?: boolean;
   /** Called with a short human message on overlaps and new approval requests. */
   notify?: Notify;
+  /** How often to look for expired claims and freed files. */
+  sweepMs?: number;
+  /** How long a file must stay free before the people waiting for it are told. */
+  freeGraceMs?: number;
+  /** Local time such as "18:00" for a daily summary through `notify`. */
+  dailySummaryAt?: string;
+  /** Provides the package teammates install, built on first use. */
+  teamPackage?: () => Promise<string>;
 }
 
 const WEAK_TOKENS = new Set([
@@ -333,7 +344,26 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
     }
   });
 
+  // Claims can also end by timing out, which no request announces, so look regularly.
+  const sweep = setInterval(() => {
+    try {
+      for (const freed of storage.sweepWaits(projectId, options.freeGraceMs ?? 60_000)) {
+        events.emit('event', { type: 'file.free', data: freed });
+        options.notify?.(describeFreed(freed));
+      }
+      if (options.notify && options.dailySummaryAt) {
+        const summary = dueSummary(storage, projectId, options.dailySummaryAt);
+        if (summary) options.notify(summary);
+      }
+    } catch (err) {
+      app.log.error(err, 'The regular check failed');
+    }
+  }, options.sweepMs ?? 15_000);
+  sweep.unref();
+
   const app = Fastify({ logger: options.logger ?? false });
+
+  app.addHook('onClose', async () => clearInterval(sweep));
 
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof SynapseError) {
@@ -459,6 +489,21 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
     const { member, token } = storage.redeemInvite(projectId, code);
     events.emit('event', { type: 'member.joined', data: member });
     return { projectId, member, token, workflowProfile, privacyMode: privacy.getMode() };
+  });
+
+  // Public like the dashboard files: the package is the open source code and holds no keys.
+  let packed: Promise<string> | undefined;
+  app.get('/synapse.tgz', async (req, reply) => {
+    if (!options.teamPackage) return reply.status(404).send({ error: 'NOT_FOUND', message: 'This hub offers no package' });
+    packed ??= options.teamPackage();
+    try {
+      const file = await packed;
+      return await reply.header('cache-control', 'no-store').type('application/gzip').send(createReadStream(file));
+    } catch (err) {
+      packed = undefined;
+      req.log.error(err, 'Building the team package failed');
+      return reply.status(503).send({ error: 'UNAVAILABLE', message: 'The package could not be built. See the hub log.' });
+    }
   });
 
   registerDashboard(app);
@@ -587,12 +632,48 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
         memberId: z.string().min(1).max(128),
         file: z.string().min(1).max(500),
         holders: z.array(z.string().min(1).max(128)).min(1).max(20),
+        symbols: z.array(z.string().min(1).max(200)).max(500).optional(),
       });
       const body = bindIdentity(req as AuthedRequest, WarningBody.parse(req.body));
       storage.recordWarning(projectId, body.memberId, body.file, body.holders);
+      // Whoever was warned probably wants to know when the file is free. Editing it anyway cancels this.
+      storage.addWait(projectId, body.memberId, body.file, body.symbols);
       events.emit('event', { type: 'guard.warned', data: body });
       return { ok: true };
     });
+
+    // ---- Waiting for a file ----
+    const WaitBody = z.object({
+      memberId: z.string().min(1).max(128),
+      file: z.string().min(1).max(500).transform(normalizeRepoPath),
+    });
+
+    /** Asks for a file: answers at once when it is free, otherwise remembers who to tell. */
+    api.post('/waits', async (req: AuthedRequest) => {
+      const { memberId, file } = bindIdentity(req, WaitBody.parse(req.body));
+      const holders = storage.listHolders(projectId, memberId, file);
+      if (holders.length === 0) storage.removeWait(projectId, memberId, file);
+      else if (!storage.listWaits(projectId, memberId).some((w) => w.file === file && !w.notifiedAt)) {
+        storage.addWait(projectId, memberId, file);
+      }
+      return {
+        file,
+        state: holders.length === 0 ? 'free' : 'waiting',
+        holders: holders.map((w) => ({ memberId: w.memberId, branch: w.branch, intent: w.intent })),
+      };
+    });
+
+    api.get('/waits', async (req: AuthedRequest) => {
+      const { memberId } = bindIdentity(req, WaitBody.pick({ memberId: true }).parse(req.query));
+      return storage.listWaits(projectId, memberId);
+    });
+
+    api.delete('/waits', async (req: AuthedRequest) => {
+      const { memberId, file } = bindIdentity(req, WaitBody.parse(req.query));
+      return { removed: storage.removeWait(projectId, memberId, file) };
+    });
+
+    api.get('/summary', async () => ({ text: buildSummary(storage, projectId) ?? 'Nothing happened in the last 24 hours.' }));
 
     api.get('/audit/export', { preHandler: requireAdmin }, async () => storage.exportAudit(projectId));
 

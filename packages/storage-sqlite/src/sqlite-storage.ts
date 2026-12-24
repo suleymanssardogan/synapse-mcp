@@ -17,7 +17,9 @@ import {
   CreateHandoffInput,
   DecisionRecord,
   DodItem,
+  FileWait,
   ForbiddenError,
+  FreedFile,
   GraphEdge,
   GraphEdgeRelation,
   GraphNode,
@@ -36,6 +38,7 @@ import {
   ShareLessonInput,
   SharedLesson,
   StoragePort,
+  TeamActivity,
   TeamMember,
   TeamStats,
   UpdateHandoffInput,
@@ -534,6 +537,8 @@ export class SqliteStorage implements StoragePort {
         );
 
       this.linkStoryToFiles(input.projectId, sprintId, input.storyRef, normalizedFiles);
+      // Going ahead with a file means no longer waiting for it.
+      for (const file of normalizedFiles) this.removeWait(input.projectId, input.memberId, file);
 
       const claim: WipClaim = {
         id,
@@ -614,6 +619,10 @@ export class SqliteStorage implements StoragePort {
         );
       const added = files.filter((f) => !current.files.includes(f));
       this.linkStoryToFiles(input.projectId, current.sprintId, current.storyRef, added);
+      const touched = files.filter(
+        (f) => added.includes(f) || JSON.stringify(symbols?.[f]) !== JSON.stringify(current.symbols?.[f]),
+      );
+      for (const file of touched) this.removeWait(input.projectId, current.memberId, file);
       return { claim: { ...current, files, symbols, version, seq, updatedAt, expiresAt }, conflicts };
     });
   }
@@ -721,6 +730,96 @@ export class SqliteStorage implements StoragePort {
           )
           .all(projectId, now) as SqlRow[]);
     return rows.map((r) => this.mapWip(r));
+  }
+
+  // ---- Waiting for a file ----
+
+  listHolders(projectId: string, memberId: string, file: string, symbols?: string[]): WipClaim[] {
+    const wanted = { files: [file], symbols: symbols?.length ? { [file]: symbols } : undefined };
+    return this.listActiveWips(projectId).filter(
+      (w) => w.memberId !== memberId && overlapsBetween(wanted, w).some((o) => o.level === 'same'),
+    );
+  }
+
+  addWait(projectId: string, memberId: string, file: string, symbols?: string[]): void {
+    const [normalized] = normalizeRepoPaths([file]);
+    if (!normalized) throw new VerificationGateError('A valid repository file path is required');
+    this.db
+      .prepare(
+        `INSERT INTO file_waits (project_id, file, member_id, symbols_json, created_at) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(project_id, file, member_id) DO UPDATE SET
+           symbols_json = excluded.symbols_json, created_at = excluded.created_at, freed_at = NULL, notified_at = NULL`,
+      )
+      .run(projectId, normalized, memberId, symbols?.length ? JSON.stringify(symbols) : null, nowIso());
+  }
+
+  removeWait(projectId: string, memberId: string, file: string): boolean {
+    return (
+      this.db
+        .prepare('DELETE FROM file_waits WHERE project_id = ? AND member_id = ? AND file = ?')
+        .run(projectId, memberId, file).changes > 0
+    );
+  }
+
+  listWaits(projectId: string, memberId?: string): FileWait[] {
+    const rows = this.db
+      .prepare('SELECT * FROM file_waits WHERE project_id = ? AND (? IS NULL OR member_id = ?) ORDER BY created_at')
+      .all(projectId, memberId ?? null, memberId ?? null) as SqlRow[];
+    return rows.map((r) => ({
+      file: String(r.file),
+      memberId: String(r.member_id),
+      ...(r.symbols_json ? { symbols: JSON.parse(String(r.symbols_json)) as string[] } : {}),
+      createdAt: String(r.created_at),
+      ...(r.notified_at ? { notifiedAt: String(r.notified_at) } : {}),
+    }));
+  }
+
+  sweepWaits(projectId: string, graceMs: number): FreedFile[] {
+    return this.withTransaction(() => {
+      this.expireStaleWips(projectId);
+      const day = 24 * 60 * 60;
+      this.db
+        .prepare('DELETE FROM file_waits WHERE project_id = ? AND (notified_at < ? OR created_at < ?)')
+        .run(projectId, addSecondsIso(-day), addSecondsIso(-7 * day));
+
+      const freed = new Map<string, FreedFile>();
+      const rows = this.db
+        .prepare('SELECT * FROM file_waits WHERE project_id = ? AND notified_at IS NULL')
+        .all(projectId) as SqlRow[];
+      const mark = this.db.prepare(
+        'UPDATE file_waits SET freed_at = ?, notified_at = ? WHERE project_id = ? AND file = ? AND member_id = ?',
+      );
+      for (const r of rows) {
+        const file = String(r.file);
+        const memberId = String(r.member_id);
+        const symbols = r.symbols_json ? (JSON.parse(String(r.symbols_json)) as string[]) : undefined;
+        if (this.listHolders(projectId, memberId, file, symbols).length > 0) {
+          if (r.freed_at) mark.run(null, null, projectId, file, memberId);
+          continue;
+        }
+        const freedAt = r.freed_at ? String(r.freed_at) : nowIso();
+        // A session that restarts lets go for a moment, so wait before telling anyone.
+        const due = Date.now() - Date.parse(freedAt) >= graceMs;
+        mark.run(freedAt, due ? nowIso() : null, projectId, file, memberId);
+        if (!due) continue;
+        const entry = freed.get(file) ?? { file, waiting: [], last: this.lastHolder(projectId, memberId, file) };
+        entry.waiting.push(memberId);
+        freed.set(file, entry);
+      }
+      return [...freed.values()];
+    });
+  }
+
+  private lastHolder(projectId: string, memberId: string, file: string): FreedFile['last'] {
+    const row = this.db
+      .prepare(
+        `SELECT member_id, branch, status FROM wip_claims
+         WHERE project_id = ? AND member_id <> ? AND status <> 'active'
+           AND EXISTS (SELECT 1 FROM json_each(files_json) WHERE value = ?)
+         ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(projectId, memberId, file) as SqlRow | undefined;
+    return row && { memberId: String(row.member_id), branch: String(row.branch), expired: row.status === 'expired' };
   }
 
   // ---- Decisions ----
@@ -1520,6 +1619,50 @@ export class SqliteStorage implements StoragePort {
       decided: Number(wait.n),
       averageWaitMinutes: Math.round(Number(wait.minutes ?? 0)),
     };
+  }
+
+  getActivity(projectId: string, sinceIso: string): TeamActivity {
+    const rows = this.db
+      .prepare('SELECT member_id, branch, files_json FROM wip_claims WHERE project_id = ? AND updated_at >= ? ORDER BY seq')
+      .all(projectId, sinceIso) as SqlRow[];
+    const members = new Map<string, { files: Set<string>; branches: Set<string> }>();
+    for (const r of rows) {
+      const entry = members.get(String(r.member_id)) ?? { files: new Set(), branches: new Set() };
+      for (const f of JSON.parse(String(r.files_json)) as string[]) entry.files.add(f);
+      entry.branches.add(String(r.branch));
+      members.set(String(r.member_id), entry);
+    }
+    const count = (action: string) =>
+      Number(
+        (
+          this.db
+            .prepare('SELECT COUNT(*) AS n FROM audit_events WHERE project_id = ? AND action = ? AND timestamp >= ?')
+            .get(projectId, action, sinceIso) as SqlRow
+        ).n,
+      );
+    return {
+      members: [...members].map(([memberId, m]) => ({ memberId, files: [...m.files], branches: [...m.branches] })),
+      warnings: count('guard.warned'),
+      approved: count('approval.approve'),
+      rejected: count('approval.reject'),
+      lessons: count('lesson.shared'),
+    };
+  }
+
+  getHubState(projectId: string, key: string): string | undefined {
+    const row = this.db
+      .prepare('SELECT value FROM hub_state WHERE project_id = ? AND key = ?')
+      .get(projectId, key) as SqlRow | undefined;
+    return row && String(row.value);
+  }
+
+  setHubState(projectId: string, key: string, value: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO hub_state (project_id, key, value) VALUES (?, ?, ?)
+         ON CONFLICT(project_id, key) DO UPDATE SET value = excluded.value`,
+      )
+      .run(projectId, key, value);
   }
 
   exportAudit(projectId: string): AuditEvent[] {

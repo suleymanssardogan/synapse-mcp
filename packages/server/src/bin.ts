@@ -3,6 +3,7 @@ import { SqliteStorage } from '@synapse-mcp/storage-sqlite';
 import { PrivacyMode, WorkflowProfile } from '@synapse-mcp/core';
 import { createHubServer } from './app.js';
 import { notifierFromEnv } from './notify.js';
+import { parseSummaryTime } from './summary.js';
 
 const port = Number.parseInt(process.env.SYNAPSE_PORT ?? '4747', 10);
 const host = process.env.SYNAPSE_HOST ?? '127.0.0.1';
@@ -30,6 +31,7 @@ const app = createHubServer({
   workflowProfile,
   logger: true,
   notify: notifierFromEnv(),
+  dailySummaryAt: parseSummaryTime(process.env.SYNAPSE_DAILY_SUMMARY),
 });
 
 app.listen({ port, host }).then(() => {

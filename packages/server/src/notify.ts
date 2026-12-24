@@ -1,3 +1,5 @@
+import { FreedFile } from '@synapse-mcp/core';
+
 export type Notify = (text: string) => void;
 
 const post = (url: string, body: object) =>
@@ -10,6 +12,16 @@ const post = (url: string, body: object) =>
 
 /** Slack reads <!channel> and <@user> as mentions; escaping the brackets keeps them plain text. */
 const escapeSlack = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+/** "Free" does not mean merged, so the message says how the claim ended and on which branch. */
+export function describeFreed({ file, waiting, last }: FreedFile): string {
+  const how = !last
+    ? ''
+    : last.expired
+      ? ` ${last.memberId}'s claim timed out (branch ${last.branch}), so ask before you start.`
+      : ` ${last.memberId} let go of it (branch ${last.branch}). The change may not be on the main branch yet.`;
+  return `Synapse: ${file} is free, ${waiting.join(' and ')} ${waiting.length === 1 ? 'was' : 'were'} waiting for it.${how}`;
+}
 
 /** Slack and/or Telegram notifications, configured only through environment variables. */
 export function notifierFromEnv(env: NodeJS.ProcessEnv = process.env): Notify | undefined {

@@ -68,22 +68,52 @@ node $CLI hub start --host 0.0.0.0
 node $CLI invite ayse --url http://192.168.1.20:4747   # second terminal, one per teammate
 ```
 
-**Teammate:** clone and build synapse-mcp, then in the project folder run the printed
-`node /path/to/synapse-mcp/packages/cli/dist/bin.js join <url> <code>` with the path to your clone,
-and add the printed MCP config to the coding agent. A clone does not provide a `synapse` command;
-the printed `synapse join ...` form is for the single-file install below.
+**Teammate:** in the project folder, run the one line that `invite` prints:
+
+```bash
+npm install -g http://192.168.1.20:4747/synapse.tgz && synapse join http://192.168.1.20:4747 <code>
+```
+
+The hub builds this package from the version it runs. The command installs `synapse`, joins, and connects the
+coding tools it finds on the machine (`--tools all`, `--tools cursor,codex` or `--no-setup` to choose). The host
+does the same for their own machine with `node $CLI setup`. Someone who cloned and built the repo can instead run
+`node /path/to/synapse-mcp/packages/cli/dist/bin.js join <url> <code>`; a clone does not provide a `synapse` command.
 
 **Your own agent rules stay:** `init` and `join` add a marked Synapse section to `CLAUDE.md`, `AGENTS.md` and
 `.github/copilot-instructions.md`. Text outside the markers is never changed, and running them again updates
 only that section.
 
-**Guard (Claude Code):** run `node $CLI guard install` in the project folder. Before an edit,
-Claude Code asks you if a teammate holds that file (`--strict` blocks instead). After an edit the
-file is claimed automatically, and claims are released when the session ends. If the hub is
-unreachable the guard stays out of the way. Other coding agents still rely on the MCP tools.
+**Guard:** warns before an edit when a teammate holds the file, claims the file after an edit, and releases the
+claims when the session ends. If the hub is unreachable the guard stays out of the way. `setup` installs it, or
+`node $CLI guard install` for the guard alone.
+
+| Tool | What happens on a held file |
+| --- | --- |
+| Claude Code, GitHub Copilot (CLI and VS Code) | The tool asks you |
+| Cursor, Codex, Gemini CLI, Devin / Windsurf | The first try is refused and the agent is told to ask you. The same edit passes after that |
+| Any tool with `--strict` | The edit is refused |
+| Any other editor, or typing by hand | `watch` shows a desktop notification after the change |
+
+The hook files contain paths of your machine, so they are hidden from git through `.git/info/exclude`. Codex runs
+project hooks only after you trust them once with `/hooks`. In VS Code, the older "Local" agent reads these hooks
+only with the setting `chat.useClaudeHooks`.
 
 **Watcher (any editor or agent):** `node $CLI watch` claims every file your checkout changed
-that the main branch does not have yet, and releases them once merged.
+that the main branch does not have yet, and releases them once merged. It shows desktop notifications for
+overlaps and freed files (`--no-desktop` turns them off).
+
+**When a file is free:** whoever the guard warned is told once the file has been free for a minute, through
+Slack or Telegram, the dashboard and `watch`. Editing it anyway cancels this. From any terminal or agent,
+`node $CLI wait src/a.ts` waits for a file, and MCP clients have the `wait_for_file` tool. Free does not mean
+merged: the message names the branch and says when a claim only timed out.
+
+**Pull request comment:** `node $CLI pr-comment install` adds a GitHub workflow to your project. On each pull
+request it lists other branches from the last 30 days that change the same files, and says which files git cannot
+merge. It uses git and GitHub only, so the hub does not have to be reachable. Pull requests from forks are skipped.
+
+**Daily summary:** set `SYNAPSE_DAILY_SUMMARY=18:00` (the hub's local time) next to a Slack or Telegram setting to
+get who worked on which files, overlaps and open reviews once a day. Quiet days send nothing.
+`node $CLI summary` prints it at any time.
 
 **Conflicts per function:** the guard and the watcher read which functions a change touches in
 TypeScript, JavaScript, Python, Go and Java. Two people in the same function get the usual warning. Two
@@ -109,6 +139,7 @@ approval requests (admin key only), handoffs, team memory and the audit log.
   so they cannot act under a teammate's name. Admins can revoke keys from the dashboard.
 - The shared `agentToken` from `init` still works for backward compatibility and does not
   identify anyone. Do not hand it to teammates.
+- `/synapse.tgz` is public on the hub and is installed over the same plain HTTP connection.
 - The hub speaks plain HTTP. Use it only on a trusted network or a private VPN such as
   Tailscale. Do not expose it to the internet.
 

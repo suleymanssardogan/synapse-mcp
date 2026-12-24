@@ -17,6 +17,7 @@ await build({
   external: external.flatMap((name) => [name, `${name}/*`]),
 });
 fs.cpSync('packages/server/public', `${out}/public`, { recursive: true });
+fs.cpSync('packages/cli/assets', `${out}/assets`, { recursive: true });
 fs.copyFileSync('LICENSE', `${out}/LICENSE`);
 
 const versions = {};
@@ -28,7 +29,7 @@ fs.writeFileSync(
   JSON.stringify(
     {
       name: 'synapse-team',
-      version: '0.2.0',
+      version: '0.3.0',
       description: 'Keep a team of coding agents out of each other’s way',
       license: 'MIT',
       type: 'module',
