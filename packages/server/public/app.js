@@ -125,6 +125,9 @@ async function refreshInbox() {
       }))));
     if (inbox.freed.length) groups.push(group('Files now free', inbox.freed.map((f) => item(f.file,
       `${f.repo} · ${time(f.notifiedAt)}`, () => showImpact(f.file, `/repos/${encodeURIComponent(f.repo)}`)))));
+    if (inbox.queue?.length) groups.unshift(group('File queue', inbox.queue.map((entry) => item(entry.file,
+      `${entry.repo} · ${entry.offerUntil ? `Your turn until ${time(entry.offerUntil)}` : `Position ${entry.position}`}`,
+      () => showImpact(entry.file, `/repos/${encodeURIComponent(entry.repo)}`)))));
     fill('inbox', groups, mine ? 'No open handoffs assigned to you or files ready for you.' : 'No open handoffs, pending approvals, or freed files.');
   } catch (err) {
     if (page === navigation) fill('inbox', [], err.message);
@@ -367,10 +370,29 @@ async function showSheet(title, load, renderContent) {
 }
 
 function showImpact(file, prefix = repoPrefix()) {
-  return showSheet(file, () => request(prefix, `/graph/impact?kind=file&refId=${encodeURIComponent(file)}&depth=3`), (res) =>
+  return showSheet(file, () => request(prefix, `/graph/impact?kind=file&refId=${encodeURIComponent(file)}&depth=3`), (res) => [
+    ...(me.personal ? [fileQueueControls(file, prefix)] : []),
     res.impacted.length
-      ? [el('ul', {}, ...res.impacted.map((i) => el('li', {}, el('span', {}, i.node.label), el('span', { class: 'badge' }, i.node.kind))))]
-      : [empty('Nothing else is linked to this file yet.')]);
+      ? el('ul', {}, ...res.impacted.map((i) => el('li', {}, el('span', {}, i.node.label), el('span', { class: 'badge' }, i.node.kind))))
+      : empty('Nothing else is linked to this file yet.'),
+  ]);
+}
+
+function fileQueueControls(file, prefix) {
+  const status = el('p', { class: 'soft', role: 'status' });
+  const run = async (path, method, summarize) => {
+    try {
+      const result = await request(prefix, path, { method, body: JSON.stringify({ file }) });
+      status.textContent = summarize(result);
+      if (!$('view-inbox').hidden) await refreshInbox();
+    } catch (err) { status.textContent = err.message; }
+  };
+  return el('div', {}, el('div', { class: 'actions' },
+    el('button', { class: 'chip', onclick: () => run('/file-queue', 'POST', (entry) => entry.offerUntil
+      ? `Your turn until ${time(entry.offerUntil)}. Retry the strict edit to claim it.` : `Position ${entry.position}`) }, 'Join queue'),
+    el('button', { class: 'chip', onclick: () => run('/file-queue', 'DELETE', () => 'Queue entry removed.') }, 'Leave queue'),
+    el('button', { class: 'chip', onclick: () => run('/file-release', 'POST', (result) => result.changed ? 'File released.' : 'You do not hold this file.') }, 'Release my file')),
+  status);
 }
 
 function openHandoff(item) {

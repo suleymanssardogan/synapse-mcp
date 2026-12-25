@@ -184,6 +184,10 @@ file you waited for is free. Open a handoff directly from the inbox to read its 
 Sign in with your personal workspace key to switch between **Assigned to me** and **All team**. Agents
 can set `toMember` to an active teammate's exact name in `send_agent_handoff`. Workspace admins can
 also change or clear an assignee from an open handoff's details.
+Use the file details or `synapse queue <file>` to join the workspace file queue. When all active claims
+on a path end, the oldest entry has 90 seconds to reserve it through a strict edit hook. An expired offer
+advances to the next member. Use `synapse release-file <file>` to release only that path from your claims.
+The Inbox displays your queue position and active offers.
 
 To hand an API change to a client team, call `send_agent_handoff` from the `api` checkout with `toRepo: "web"`,
 a summary of the change, and a Definition of Done. `relatedFiles` refer to paths in `web`. The task appears in

@@ -46,6 +46,7 @@ export interface ClaimWipInput {
   intent: string;
   ttlSeconds?: number;
   workflowProfile?: WorkflowProfile;
+  queueMemberId?: string;
 }
 
 export interface UpdateWipInput {
@@ -54,6 +55,7 @@ export interface UpdateWipInput {
   sessionId: string;
   files: string[];
   symbols?: Record<string, string[]>;
+  renew?: boolean;
 }
 
 export interface ClaimWipResult {
@@ -67,7 +69,14 @@ export type ReserveWipResult = (ClaimWipResult & {
 }) | {
   claim: null;
   conflicts: Array<ConflictInfo & { expiresAt: string }>;
+  queuedFiles?: string[];
 };
+
+export interface FileQueueEntry {
+  file: string;
+  position: number;
+  offerUntil?: string;
+}
 
 export interface ReleaseWipInput {
   projectId: string;
@@ -295,6 +304,11 @@ export interface StoragePort extends GraphPort, TeamPort, InsightPort, WaitPort 
   updateWip(input: UpdateWipInput): ClaimWipResult;
   releaseWip(input: ReleaseWipInput): WipClaim;
   listActiveWips(projectId: string, sprintId?: string): WipClaim[];
+  joinFileQueue(projectId: string, file: string, memberId: string): FileQueueEntry;
+  leaveFileQueue(projectId: string, file: string, memberId: string): void;
+  listFileQueue(projectId: string, memberId: string): FileQueueEntry[];
+  sweepFileQueue(projectId: string): Array<{ memberId: string; file: string; offerUntil: string }>;
+  releaseOwnedFile(projectId: string, memberName: string, file: string): WipClaim[];
   expireStaleWips(projectId?: string): number;
 
   proposeDecision(input: ProposeDecisionInput): DecisionRecord;

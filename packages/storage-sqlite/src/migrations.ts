@@ -269,4 +269,15 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
     ALTER TABLE handoffs ADD COLUMN assignee_id TEXT;
     ALTER TABLE handoffs ADD COLUMN assignee_name TEXT;
   ` },
+  { version: 11, sql: `
+    CREATE TABLE file_queue (
+      id INTEGER PRIMARY KEY,
+      project_id TEXT NOT NULL,
+      file TEXT NOT NULL,
+      member_id TEXT NOT NULL REFERENCES members(id),
+      offer_until TEXT,
+      UNIQUE(project_id, file, member_id)
+    );
+    CREATE INDEX idx_file_queue_order ON file_queue(project_id, file, id);
+  ` },
 ];

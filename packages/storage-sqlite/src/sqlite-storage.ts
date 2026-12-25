@@ -19,6 +19,7 @@ import {
   DecisionRecord,
   DodItem,
   FileWait,
+  FileQueueEntry,
   ForbiddenError,
   FreedFile,
   GraphEdge,
@@ -551,6 +552,13 @@ export class SqliteStorage implements StoragePort {
             conflicts: conflicts.map((conflict) => ({ ...conflict, expiresAt: deadlines.get(conflict.conflictingClaimId)! })),
           };
         }
+        const queuedFiles = normalizedFiles.filter((file) => {
+          if (active.some((claim) => claim.sessionId === input.sessionId && claim.files.includes(file))) return false;
+          const busy = active.some((claim) => claim.files.includes(file));
+          const head = this.advanceFileQueue(input.projectId, file, busy);
+          return head && (head.memberId !== input.queueMemberId || !head.offerUntil);
+        });
+        if (queuedFiles.length) return { claim: null, conflicts: [], queuedFiles };
         if (!this.getSessionOwner(input.projectId, input.sessionId)) {
           this.registerSession({ ...input, role: 'developer' });
         }
@@ -612,6 +620,9 @@ export class SqliteStorage implements StoragePort {
       this.linkStoryToFiles(input.projectId, sprintId, input.storyRef, normalizedFiles);
       // Going ahead with a file means no longer waiting for it.
       for (const file of normalizedFiles) this.removeWait(input.projectId, input.memberId, file);
+      if (reserve && input.queueMemberId) {
+        for (const file of normalizedFiles) this.leaveFileQueue(input.projectId, file, input.queueMemberId);
+      }
 
       const claim: WipClaim = {
         id,
@@ -660,7 +671,7 @@ export class SqliteStorage implements StoragePort {
 
       const conflicts = this.findConflicts(input.sessionId, { files, symbols }, this.listActiveWips(input.projectId));
       const updatedAt = nowIso();
-      const expiresAt = addSecondsIso(Number(row.ttl_seconds));
+      const expiresAt = input.renew === false ? current.expiresAt : addSecondsIso(Number(row.ttl_seconds));
       const version = current.version + 1;
       const seq = this.appendAudit({
         projectId: input.projectId,
@@ -1003,6 +1014,64 @@ export class SqliteStorage implements StoragePort {
       .prepare('SELECT * FROM decisions WHERE project_id = ? AND id = ?')
       .get(projectId, id) as SqlRow | undefined;
     return row ? this.mapDecision(row) : undefined;
+  }
+
+  private advanceFileQueue(projectId: string, file: string, busy: boolean) {
+    this.db.prepare(`DELETE FROM file_queue WHERE project_id = ? AND file = ? AND
+      (offer_until <= ? OR member_id IN (SELECT id FROM members WHERE revoked_at IS NOT NULL))`).run(projectId, file, nowIso());
+    const head = this.db.prepare('SELECT id, member_id, offer_until FROM file_queue WHERE project_id = ? AND file = ? ORDER BY id LIMIT 1')
+      .get(projectId, file) as SqlRow | undefined;
+    if (!head) return;
+    const currentOffer = head.offer_until ? String(head.offer_until) : undefined;
+    if (busy || currentOffer) return { memberId: String(head.member_id), offerUntil: currentOffer, newOffer: false };
+    const offerUntil = addSecondsIso(90);
+    this.db.prepare('UPDATE file_queue SET offer_until = ? WHERE id = ?').run(offerUntil, Number(head.id));
+    return { memberId: String(head.member_id), offerUntil, newOffer: true };
+  }
+
+  joinFileQueue(projectId: string, file: string, memberId: string): FileQueueEntry {
+    return this.withTransaction(() => {
+      const busy = this.listActiveWips(projectId).some((claim) => claim.files.includes(file));
+      this.advanceFileQueue(projectId, file, busy);
+      this.db.prepare('INSERT OR IGNORE INTO file_queue (project_id, file, member_id) VALUES (?, ?, ?)').run(projectId, file, memberId);
+      this.advanceFileQueue(projectId, file, busy);
+      return this.listFileQueue(projectId, memberId).find((item) => item.file === file)!;
+    });
+  }
+
+  leaveFileQueue(projectId: string, file: string, memberId: string): void {
+    this.db.prepare('DELETE FROM file_queue WHERE project_id = ? AND file = ? AND member_id = ?').run(projectId, file, memberId);
+  }
+
+  listFileQueue(projectId: string, memberId: string): FileQueueEntry[] {
+    const rows = this.db.prepare(`SELECT file, position, offer_until FROM (
+      SELECT q.file, q.member_id, q.offer_until, ROW_NUMBER() OVER (PARTITION BY q.file ORDER BY q.id) AS position
+      FROM file_queue q JOIN members m ON m.id = q.member_id
+      WHERE q.project_id = ? AND m.revoked_at IS NULL AND (q.offer_until IS NULL OR q.offer_until > ?)
+    ) WHERE member_id = ?`).all(projectId, nowIso(), memberId) as SqlRow[];
+    return rows.map((row) => ({ file: String(row.file), position: Number(row.position), offerUntil: row.offer_until ? String(row.offer_until) : undefined }));
+  }
+
+  sweepFileQueue(projectId: string) {
+    return this.withTransaction(() => {
+      const rows = this.db.prepare('SELECT DISTINCT file FROM file_queue WHERE project_id = ?').all(projectId) as SqlRow[];
+      const busy = new Set(this.listActiveWips(projectId).flatMap((claim) => claim.files));
+      return rows.flatMap((row) => {
+        const file = String(row.file);
+        const head = this.advanceFileQueue(projectId, file, busy.has(file));
+        return head?.newOffer && head.offerUntil ? [{ memberId: head.memberId, file, offerUntil: head.offerUntil }] : [];
+      });
+    });
+  }
+
+  releaseOwnedFile(projectId: string, memberName: string, file: string): WipClaim[] {
+    return this.withTransaction(() => this.listActiveWips(projectId).filter((claim) =>
+      claim.memberId === memberName && claim.files.includes(file),
+    ).map((claim) => {
+      const files = claim.files.filter((path) => path !== file);
+      if (!files.length) return this.releaseWip({ projectId, claimId: claim.id, sessionId: claim.sessionId, actorId: memberName });
+      return this.updateWip({ projectId, claimId: claim.id, sessionId: claim.sessionId, files, symbols: claim.symbols, renew: false }).claim;
+    }));
   }
 
   // ---- Contracts ----

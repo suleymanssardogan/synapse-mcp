@@ -509,6 +509,7 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
   // Claims can also end by timing out, which no request announces, so look regularly.
   const sweep = setInterval(() => {
     try {
+      if (workspace) for (const offer of storage.sweepFileQueue(projectId)) events.emit('event', { type: 'queue.offered', data: { file: offer.file } });
       for (const freed of storage.sweepWaits(projectId, options.freeGraceMs ?? 60_000)) {
         events.emit('event', { type: 'file.free', data: freed });
         options.notify?.(describeFreed(freed));
@@ -702,6 +703,7 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
       projectId,
       workspaceId: workspace?.id,
       role: req.actorRole,
+      personal: workspace ? Boolean(req.member) : undefined,
       name: req.member?.name ?? (req.actorRole === 'admin' ? 'admin' : 'shared agent'),
     }));
 
@@ -819,10 +821,31 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
     });
 
     // ---- WIP Claims ----
+    if (workspace) {
+      const FileBody = z.object({ file: z.string().min(1).max(500).transform(normalizeRepoPath).pipe(z.string().min(1)) });
+      api.post('/file-queue', async (req: AuthedRequest, reply) => {
+        if (!req.member) return forbidden(reply, 'Use your personal workspace key to join the queue');
+        const { file } = FileBody.parse(req.body);
+        return storage.joinFileQueue(projectId, file, req.member.id);
+      });
+      api.delete('/file-queue', async (req: AuthedRequest, reply) => {
+        if (!req.member) return forbidden(reply, 'Use your personal workspace key');
+        const { file } = FileBody.parse(req.body);
+        storage.leaveFileQueue(projectId, file, req.member.id);
+        return { ok: true };
+      });
+      api.post('/file-release', async (req: AuthedRequest, reply) => {
+        if (!req.member) return forbidden(reply, 'Use your personal workspace key to release your file');
+        const { file } = FileBody.parse(req.body);
+        const claims = storage.releaseOwnedFile(projectId, req.member.name, file);
+        if (claims.length) events.emit('event', { type: 'wip.file-released', data: { file } });
+        return { changed: claims.length };
+      });
+    }
     api.post('/wip/reserve', async (req: AuthedRequest, reply) => {
       const body = bindIdentity(req, ClaimWipBody.parse(req.body));
       if (!ownsSession(req, body.sessionId)) return forbidden(reply, 'Session belongs to another member');
-      const result = storage.reserveWip({ ...body, projectId, intent: privacy.sanitizeText(body.intent), workflowProfile });
+      const result = storage.reserveWip({ ...body, projectId, intent: privacy.sanitizeText(body.intent), workflowProfile, queueMemberId: req.member?.id });
       if (result.claim && result.created) {
         events.emit('event', { type: 'wip.claimed', data: result.claim });
       }

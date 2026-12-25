@@ -142,6 +142,9 @@ async function reserve(hub: Hub, root: string, sessionId: string, edits: Planned
     );
     return notes.length > 0 ? { kind: 'note', message: notes.join(' ') } : { kind: 'clear' };
   }
+  if (result.queuedFiles?.length) {
+    return { kind: 'deny', message: `Synapse: ${result.queuedFiles.join(', ')} is queued. Use synapse queue <file> and retry when offered.` };
+  }
 
   await Promise.all(files.flatMap((file) => {
     const holders = result.conflicts.filter((conflict) => conflict.file === file);
@@ -155,7 +158,7 @@ async function reserve(hub: Hub, root: string, sessionId: string, edits: Planned
   const details = result.conflicts.map((conflict) =>
     `${describeOverlap(conflict.file, conflict.symbols)} is held by ${conflict.memberId} on ${conflict.branch} (lease expires at ${conflict.expiresAt} unless renewed)`,
   );
-  return { kind: 'deny', message: `Synapse: ${details.join('. ')}. Coordinate or run synapse wait <file> before retrying.` };
+  return { kind: 'deny', message: `Synapse: ${details.join('. ')}. Coordinate or run synapse ${hub.cfg.workspaceId ? 'queue' : 'wait'} <file> before retrying.` };
 }
 
 /** Looks for teammates in the files an edit is about to change. */
