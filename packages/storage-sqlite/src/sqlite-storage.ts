@@ -1104,6 +1104,13 @@ export class SqliteStorage implements StoragePort {
 
   // ---- A2A Handoffs ----
 
+  listOpenHandoffs(projectId: string, limit = -1): AgentHandoff[] {
+    const rows = this.db.prepare(
+      `SELECT * FROM handoffs WHERE project_id = ? AND status IN ('open', 'in_progress', 'pending_approval') ORDER BY seq DESC LIMIT ?`,
+    ).all(projectId, limit) as SqlRow[];
+    return rows.map((row) => this.mapHandoff(row));
+  }
+
   createHandoff(input: CreateHandoffInput): AgentHandoff {
     return this.withTransaction(() => {
       const kind = input.fromProjectId ? `handoff:${input.fromProjectId}` : 'handoff';
@@ -1559,12 +1566,7 @@ export class SqliteStorage implements StoragePort {
     const activeWips = this.listActiveWips(projectId, sprintId);
     const pendingApprovals = this.listPendingApprovals(projectId);
 
-    const handoffRows = this.db
-      .prepare(
-        `SELECT * FROM handoffs WHERE project_id = ? AND status IN ('open', 'in_progress', 'pending_approval') ORDER BY seq DESC LIMIT 20`,
-      )
-      .all(projectId) as SqlRow[];
-    const openHandoffs = handoffRows.map((r) => this.mapHandoff(r));
+    const openHandoffs = this.listOpenHandoffs(projectId, 20);
 
     const decRows = this.db
       .prepare(

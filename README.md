@@ -179,6 +179,8 @@ synapse doctor
 Open the Hub URL and sign in with the key in `~/.synapse/workspaces`. The **Now** view shows active claims,
 overlaps, and pending approvals across repositories. Select a repository for its live activity, approvals,
 handoffs, and memory. Revoking a teammate's key applies across the workspace.
+The workspace **Inbox** collects open handoffs and pending approvals from every repo. It also shows when a
+file you waited for is free. Open a handoff directly from the inbox to read its summary and checklist.
 
 To hand an API change to a client team, call `send_agent_handoff` from the `api` checkout with `toRepo: "web"`,
 a summary of the change, and a Definition of Done. `relatedFiles` refer to paths in `web`. The task appears in

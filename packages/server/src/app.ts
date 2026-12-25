@@ -5,6 +5,7 @@ import { EventEmitter } from 'node:events';
 import { z } from 'zod';
 import { registerDashboard } from './dashboard.js';
 import { buildOverview, findFileConflicts } from './overview.js';
+import { buildWorkspaceInbox } from './inbox.js';
 import { buildSummary, dueSummary } from './summary.js';
 import { Notify, describeFreed } from './notify.js';
 import {
@@ -422,6 +423,8 @@ export function createWorkspaceServer(options: WorkspaceServerOptions): FastifyI
       };
     }),
   }));
+  app.get('/api/v1/workspace/inbox', { preHandler: authenticate }, async (req: AuthedRequest) =>
+    buildWorkspaceInbox(storage, repos, req.member?.name));
   app.post('/api/v1/workspace/invites', { preHandler: [authenticate, requireAdmin] }, async (req) => {
     const body = InviteBody.parse(req.body);
     return { ...storage.createInvite(workspace.membershipScope, body.name, body.ttlSeconds), name: body.name };

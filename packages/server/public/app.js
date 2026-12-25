@@ -9,6 +9,7 @@ let timer;
 let workspace;
 let selectedRepo;
 let navigation = 0;
+let sheetRequest = 0;
 
 function el(tag, attrs = {}, ...kids) {
   const node = document.createElement(tag);
@@ -77,6 +78,7 @@ async function start() {
   $('app').hidden = false;
   $('project').textContent = workspace?.name ?? me.projectId;
   $('team-btn').hidden = me.role !== 'admin';
+  $('inbox-tab').hidden = !workspace;
   showView('now');
   listen();
   timer = setInterval(safeRefresh, 15000); // leases expire without an event
@@ -91,6 +93,33 @@ async function refresh() {
   data = overview;
   workspace = updatedWorkspace;
   render();
+  if (!$('view-inbox').hidden) await refreshInbox();
+}
+
+async function refreshInbox() {
+  const page = navigation;
+  try {
+    const inbox = await request('', '/workspace/inbox');
+    if (page !== navigation || $('view-inbox').hidden) return;
+    const group = (title, items) => el('div', {}, el('h2', {}, title), ...items);
+    const item = (title, detail, onclick) => el('button', { class: 'inbox-item', onclick },
+      el('strong', {}, title), el('span', { class: 'soft' }, detail));
+    const groups = [];
+    if (inbox.handoffs.length) groups.push(group('Handoffs', inbox.handoffs.map((h) => item(h.title,
+      `${h.fromRepo ? `${h.fromRepo} → ` : ''}${h.repo} · ${h.to}`, () => openHandoff(h)))));
+    if (inbox.approvals.length) groups.push(group('Pending approvals', inbox.approvals.map((a) => item(a.title,
+      `${a.repo} · ${a.kind}`, async () => {
+        await chooseRepo(a.repo);
+        if (selectedRepo !== a.repo) return;
+        showView('review');
+        $(`approval-${a.id}`)?.focus();
+      }))));
+    if (inbox.freed.length) groups.push(group('Files now free', inbox.freed.map((f) => item(f.file,
+      `${f.repo} · ${time(f.notifiedAt)}`, () => showImpact(f.file, `/repos/${encodeURIComponent(f.repo)}`)))));
+    fill('inbox', groups, 'No open handoffs, pending approvals, or freed files.');
+  } catch (err) {
+    if (page === navigation) fill('inbox', [], err.message);
+  }
 }
 const safeRefresh = () =>
   refresh().catch((err) => {
@@ -288,18 +317,34 @@ function renderNow(hot) {
     el('li', {}, el('time', {}, time(e.timestamp)), el('span', {}, e.summary))), 'No activity yet.');
 }
 
-async function showImpact(file) {
-  $('sheet-title').textContent = file;
-  $('impact').replaceChildren(empty('Looking up links…'));
+async function showSheet(title, load, renderContent) {
+  const lookup = ++sheetRequest;
+  $('sheet-title').textContent = title;
+  $('impact').replaceChildren(empty('Loading…'));
   if (!$('sheet').open) $('sheet').showModal();
   try {
-    const res = await api(`/graph/impact?kind=file&refId=${encodeURIComponent(file)}&depth=3`);
-    fill('impact', res.impacted.length
-      ? [el('ul', {}, ...res.impacted.map((i) => el('li', {}, el('span', {}, i.node.label), el('span', { class: 'badge' }, i.node.kind))))]
-      : [], 'Nothing else is linked to this file yet.');
+    const result = await load();
+    if (lookup === sheetRequest) $('impact').replaceChildren(...renderContent(result));
   } catch (err) {
-    $('impact').replaceChildren(el('p', { class: 'error' }, err.message));
+    if (lookup === sheetRequest) $('impact').replaceChildren(el('p', { class: 'error' }, err.message));
   }
+}
+
+function showImpact(file, prefix = repoPrefix()) {
+  return showSheet(file, () => request(prefix, `/graph/impact?kind=file&refId=${encodeURIComponent(file)}&depth=3`), (res) =>
+    res.impacted.length
+      ? [el('ul', {}, ...res.impacted.map((i) => el('li', {}, el('span', {}, i.node.label), el('span', { class: 'badge' }, i.node.kind))))]
+      : [empty('Nothing else is linked to this file yet.')]);
+}
+
+function openHandoff(item) {
+  const prefix = `/repos/${encodeURIComponent(item.repo)}`;
+  return showSheet(item.title, () => request(prefix, `/context/handoff/${encodeURIComponent(item.id)}`), (task) => [
+    el('p', { class: 'soft' }, `${task.fromProjectId ? `${task.fromProjectId} → ` : ''}${item.repo} · ${task.toAgentId ?? task.toRole}`),
+    el('p', {}, task.summary),
+    ...(task.dodChecklist.length ? [el('ul', {}, ...task.dodChecklist.map((check) => el('li', {},
+      check.item, el('span', { class: 'badge' }, check.verified ? 'Done' : 'Open'))))] : []),
+  ]);
 }
 
 async function decide(item, decision, reason) {
@@ -327,7 +372,7 @@ function renderApprovals() {
   fill('approvals', data.pendingApprovals.map((item) => {
     const why = el('textarea', { rows: 2, placeholder: 'Why not? The agent will see this.', 'aria-label': 'Rejection reason' });
     why.hidden = true;
-    return el('article', { class: 'card' },
+    return el('article', { class: 'card', id: `approval-${item.id}`, tabindex: '-1' },
       el('span', { class: item.breaking ? 'badge breaking' : 'badge' }, item.breaking ? `Breaking ${item.kind}` : label(item.kind)),
       el('h3', {}, item.title),
       el('div', { class: 'soft' }, `Proposed by ${item.proposedBy}`),
@@ -395,6 +440,7 @@ function showView(name) {
   for (const panel of document.querySelectorAll('[data-panel]')) panel.hidden = panel.dataset.panel !== name;
   for (const tab of document.querySelectorAll('#tabs [role=tab]')) tab.setAttribute('aria-selected', String(tab.dataset.view === name));
   movePill();
+  if (name === 'inbox') void refreshInbox();
 }
 function movePill() {
   const tab = document.querySelector('#tabs [aria-selected=true]');
