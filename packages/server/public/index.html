@@ -41,6 +41,10 @@
   <main id="main">
     <section data-panel="inbox" id="view-inbox" hidden>
       <div class="hero"><h1>Workspace inbox</h1></div>
+      <div id="inbox-scope" class="actions" role="group" aria-label="Inbox view" hidden>
+        <button class="chip" id="inbox-mine" aria-pressed="true">Assigned to me</button>
+        <button class="chip" id="inbox-team" aria-pressed="false">All team</button>
+      </div>
       <div id="inbox" aria-live="polite"></div>
     </section>
     <section id="view-now" data-panel="now">

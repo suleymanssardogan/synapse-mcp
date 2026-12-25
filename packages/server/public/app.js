@@ -10,6 +10,7 @@ let workspace;
 let selectedRepo;
 let navigation = 0;
 let sheetRequest = 0;
+let inboxScope = 'mine';
 
 function el(tag, attrs = {}, ...kids) {
   const node = document.createElement(tag);
@@ -50,6 +51,7 @@ function showGate(message = '') {
   sessionStorage.removeItem('synapse-token');
   workspace = undefined;
   selectedRepo = undefined;
+  inboxScope = 'mine';
   $('main').inert = false;
   $('team-btn').disabled = false;
   $('app').hidden = true;
@@ -103,13 +105,18 @@ async function refreshInbox() {
   try {
     const inbox = await request('', '/workspace/inbox');
     if (page !== navigation || $('view-inbox').hidden) return;
+    const mine = inbox.personal && inboxScope === 'mine';
+    $('inbox-scope').hidden = !inbox.personal;
+    $('inbox-mine').setAttribute('aria-pressed', String(mine));
+    $('inbox-team').setAttribute('aria-pressed', String(!mine));
     const group = (title, items) => el('div', {}, el('h2', {}, title), ...items);
     const item = (title, detail, onclick) => el('button', { class: 'inbox-item', onclick },
       el('strong', {}, title), el('span', { class: 'soft' }, detail));
     const groups = [];
-    if (inbox.handoffs.length) groups.push(group('Handoffs', inbox.handoffs.map((h) => item(h.title,
+    const handoffs = mine ? inbox.handoffs.filter((handoff) => handoff.assignedToMe) : inbox.handoffs;
+    if (handoffs.length) groups.push(group('Handoffs', handoffs.map((h) => item(h.title,
       `${h.fromRepo ? `${h.fromRepo} → ` : ''}${h.repo} · ${h.to}`, () => openHandoff(h)))));
-    if (inbox.approvals.length) groups.push(group('Pending approvals', inbox.approvals.map((a) => item(a.title,
+    if (!mine && inbox.approvals.length) groups.push(group('Pending approvals', inbox.approvals.map((a) => item(a.title,
       `${a.repo} · ${a.kind}`, async () => {
         await chooseRepo(a.repo);
         if (selectedRepo !== a.repo) return;
@@ -118,7 +125,7 @@ async function refreshInbox() {
       }))));
     if (inbox.freed.length) groups.push(group('Files now free', inbox.freed.map((f) => item(f.file,
       `${f.repo} · ${time(f.notifiedAt)}`, () => showImpact(f.file, `/repos/${encodeURIComponent(f.repo)}`)))));
-    fill('inbox', groups, 'No open handoffs, pending approvals, or freed files.');
+    fill('inbox', groups, mine ? 'No open handoffs assigned to you or files ready for you.' : 'No open handoffs, pending approvals, or freed files.');
   } catch (err) {
     if (page === navigation) fill('inbox', [], err.message);
   }
@@ -369,12 +376,36 @@ function showImpact(file, prefix = repoPrefix()) {
 function openHandoff(item) {
   const prefix = `/repos/${encodeURIComponent(item.repo)}`;
   return showSheet(item.title, () => request(prefix, `/context/handoff/${encodeURIComponent(item.id)}`), (task) => [
-    el('p', { class: 'soft' }, `${task.fromProjectId ? `${task.fromProjectId} → ` : ''}${item.repo} · ${task.toAgentId ?? task.toRole}`),
+    el('p', { class: 'soft' }, `${task.fromProjectId ? `${task.fromProjectId} → ` : ''}${item.repo} · ${task.assignee?.name ?? task.toAgentId ?? task.toRole}`),
     el('p', {}, task.summary),
     ...(task.sourcePr ? [el('a', { href: task.sourcePr, rel: 'noreferrer', target: '_blank' }, 'Source pull request')] : []),
     ...(task.dodChecklist.length ? [el('ul', {}, ...task.dodChecklist.map((check) => el('li', {},
       check.item, el('span', { class: 'badge' }, check.verified ? 'Done' : 'Open'))))] : []),
+    ...(me.role === 'admin' && !['done', 'rejected'].includes(task.status) ? [assigneeEditor(item, task, prefix)] : []),
   ]);
+}
+
+function assigneeEditor(item, task, prefix) {
+  const select = el('select', { class: 'chip', 'aria-label': 'Assignee' },
+    el('option', { value: '' }, 'Unassigned'),
+    ...data.members.map((member) => el('option', { value: member.id }, member.name)));
+  select.value = data.members.some((member) => member.id === task.assignee?.id) ? task.assignee.id : '';
+  const status = el('p', { class: 'error', role: 'status' });
+  const save = el('button', { class: 'chip', onclick: async () => {
+    save.disabled = true;
+    try {
+      await request(prefix, `/handoffs/${encodeURIComponent(item.id)}/assignee`, {
+        method: 'PATCH', body: JSON.stringify({ memberId: select.value || null, expectedVersion: task.version }),
+      });
+      if (!$('sheet').open || !save.isConnected) return;
+      await openHandoff(item);
+      await refreshInbox();
+    } catch (err) {
+      status.textContent = err.status === 409 ? 'The handoff changed. Reopen it and try again.' : err.message;
+      save.disabled = false;
+    }
+  } }, 'Save assignee');
+  return el('div', {}, el('div', { class: 'actions' }, select, save), status);
 }
 
 async function decide(item, decision, reason) {
@@ -429,7 +460,7 @@ function renderBoard() {
     return el('div', { class: 'col' }, el('h2', {}, `${title} · ${items.length}`),
       ...(items.length ? items.map((h) => el('article', {},
         el('b', {}, h.title),
-        el('div', { class: 'soft' }, `${label(h.fromMemberId)}${h.fromProjectId ? ` from ${h.fromProjectId}` : ''} to ${h.toRole}`),
+        el('div', { class: 'soft' }, `${label(h.fromMemberId)}${h.fromProjectId ? ` from ${h.fromProjectId}` : ''} to ${h.assignee?.name ?? h.toRole}`),
         el('p', {}, h.summary),
         h.dodChecklist.length ? el('small', { class: 'soft' }, `${h.dodChecklist.filter((d) => d.verified).length} of ${h.dodChecklist.length} checks done`) : null)) : [empty('Empty')]));
   }));
@@ -489,6 +520,8 @@ $('gate').addEventListener('submit', (e) => {
 $('leave').addEventListener('click', () => showGate());
 $('repo-select').addEventListener('change', (e) => chooseRepo(e.target.value));
 $('team-btn').addEventListener('click', () => $('team').showModal());
+$('inbox-mine').addEventListener('click', () => { inboxScope = 'mine'; void refreshInbox(); });
+$('inbox-team').addEventListener('click', () => { inboxScope = 'team'; void refreshInbox(); });
 for (const button of document.querySelectorAll('[data-close]')) {
   button.addEventListener('click', () => button.closest('dialog').close());
 }

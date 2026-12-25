@@ -234,6 +234,7 @@ export const AgentHandoffSchema = z.object({
   fromMemberId: z.string().min(1),
   toRole: z.string().min(1),
   toAgentId: z.string().optional(),
+  assignee: z.object({ id: z.string(), name: z.string() }).optional(),
   title: z.string().min(1).max(200),
   summary: z.string().min(1).max(2000),
   snippet: z.string().max(4000).optional(),
