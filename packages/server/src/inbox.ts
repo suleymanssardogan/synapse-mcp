@@ -12,5 +12,6 @@ export function buildWorkspaceInbox(storage: StoragePort, repos: readonly string
   const freed = member ? repos.flatMap((repo) => storage.listWaits(repo, member.name).flatMap((wait) =>
     wait.notifiedAt ? [{ repo, file: wait.file, notifiedAt: wait.notifiedAt }] : [],
   )).sort((a, b) => b.notifiedAt.localeCompare(a.notifiedAt)) : [];
-  return { handoffs, approvals, freed, personal: member !== undefined };
+  const queue = member ? repos.flatMap((repo) => storage.listFileQueue(repo, member.id).map((entry) => ({ repo, ...entry }))) : [];
+  return { handoffs, approvals, freed, queue, personal: member !== undefined };
 }

@@ -15,7 +15,7 @@ import {
   runSummary,
 } from './commands.js';
 import { desktopNotify } from './desktop.js';
-import { findRepoRoot, runHook } from './guard.js';
+import { connect, findRepoRoot, runHook } from './guard.js';
 import { HookInput, HookTool } from './hook-events.js';
 import { installPrComment } from './pr-comment.js';
 import { TOOLS, SetupResult, parseTools, setupTools } from './tools.js';
@@ -222,6 +222,30 @@ program
   });
 
 const guardCmd = program.command('guard').description('Warn before editing a file a teammate is working on');
+program.command('queue <file>')
+  .description('Join the workspace queue for a repository-relative path')
+  .option('--leave', 'Leave the queue')
+  .action(async (file, opts) => {
+    const root = findRepoRoot(process.cwd());
+    if (!root) throw new Error('No Synapse checkout here');
+    const hub = await connect(root);
+    if (opts.leave) {
+      await hub.call('DELETE', '/file-queue', { file });
+      console.log('Left the queue.');
+    } else {
+      const item = await hub.call<{ position: number; offerUntil?: string }>('POST', '/file-queue', { file });
+      console.log(item.offerUntil ? `Your turn. Retry the strict edit by ${item.offerUntil}.` : `Position ${item.position}. Check Inbox for your turn.`);
+    }
+  });
+program.command('release-file <file>')
+  .description('Release your workspace claims on a repository-relative path')
+  .action(async (file) => {
+    const root = findRepoRoot(process.cwd());
+    if (!root) throw new Error('No Synapse checkout here');
+    const hub = await connect(root);
+    const result = await hub.call<{ changed: number }>('POST', '/file-release', { file });
+    console.log(result.changed ? 'File released.' : 'You do not hold this file.');
+  });
 guardCmd
   .command('install')
   .description('Add the guard hooks to the coding tools on this machine for this project')
