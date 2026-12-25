@@ -15,7 +15,9 @@ import {
   GraphNodeKind,
   GraphScope,
   HandoffStatus,
+  HookObservation,
   PendingApprovalItem,
+  RecordedHookObservation,
   SharedLesson,
   WipClaim,
   WorkflowProfile,
@@ -280,6 +282,8 @@ export interface StoragePort extends GraphPort, TeamPort, InsightPort, WaitPort 
   /** Assigns this database to one workspace. Reopening it for that workspace is idempotent. */
   bindWorkspace(workspaceId: string): void;
   getWorkspaceId(): string | undefined;
+  recordHookObservation(projectId: string, observation: HookObservation): void;
+  listHookObservations(projectId: string): RecordedHookObservation[];
   registerSession(input: RegisterSessionInput): AgentSession;
   heartbeatSession(projectId: string, sessionId: string, lastSeenSeq?: number, ttlSeconds?: number): AgentSession;
   listActiveSessions(projectId: string): AgentSession[];

@@ -79,6 +79,7 @@ async function start() {
   $('project').textContent = workspace?.name ?? me.projectId;
   $('team-btn').hidden = me.role !== 'admin';
   $('inbox-tab').hidden = !workspace;
+  $('clients-tab').hidden = !workspace;
   showView('now');
   listen();
   timer = setInterval(safeRefresh, 15000); // leases expire without an event
@@ -94,6 +95,7 @@ async function refresh() {
   workspace = updatedWorkspace;
   render();
   if (!$('view-inbox').hidden) await refreshInbox();
+  if (!$('view-clients').hidden) await refreshClients();
 }
 
 async function refreshInbox() {
@@ -119,6 +121,33 @@ async function refreshInbox() {
     fill('inbox', groups, 'No open handoffs, pending approvals, or freed files.');
   } catch (err) {
     if (page === navigation) fill('inbox', [], err.message);
+  }
+}
+
+async function refreshClients() {
+  const page = navigation;
+  try {
+    const result = await request('', '/workspace/clients');
+    if (page !== navigation || $('view-clients').hidden) return;
+    const names = { claude: 'Claude Code', copilot: 'GitHub Copilot', 'claude-compatible': 'Claude Code / Copilot shared hook',
+      cursor: 'Cursor', codex: 'Codex', gemini: 'Gemini CLI', devin: 'Devin' };
+    const events = { before: 'Before edit', after: 'After edit', end: 'Session ended' };
+    const activeMembers = new Set(result.clients.map((client) => client.memberId));
+    const withoutReport = result.members.filter((member) => !activeMembers.has(member));
+    fill('clients', [
+      ...result.clients.map((client) => {
+        const date = new Date(client.lastSeenAt);
+        const recent = Date.now() - date.getTime() <= 15 * 60_000;
+        return el('article', { class: 'card' },
+          el('strong', {}, `${client.memberId} · ${names[client.client] ?? client.client}`),
+          el('span', {}, `${client.repo} · ${client.agentId} · ${client.strict ? 'Strict' : 'Advisory'}`),
+          el('span', { class: 'soft' }, `${events[client.event]} · ${recent ? 'Recent report' : 'No recent report'} · `,
+            el('time', { datetime: client.lastSeenAt }, date.toLocaleString())));
+      }),
+      ...(withoutReport.length ? [el('h2', {}, 'No hook received yet'), el('p', {}, withoutReport.join(', '))] : []),
+    ], 'No client activity has reached the Hub yet.');
+  } catch (err) {
+    if (page === navigation) fill('clients', [], err.message);
   }
 }
 const safeRefresh = () =>
@@ -442,6 +471,7 @@ function showView(name) {
   for (const tab of document.querySelectorAll('#tabs [role=tab]')) tab.setAttribute('aria-selected', String(tab.dataset.view === name));
   movePill();
   if (name === 'inbox') void refreshInbox();
+  if (name === 'clients') void refreshClients();
 }
 function movePill() {
   const tab = document.querySelector('#tabs [aria-selected=true]');

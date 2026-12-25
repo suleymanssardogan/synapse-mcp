@@ -44,10 +44,10 @@ export async function connect(root: string) {
   const token = process.env.SYNAPSE_AGENT_TOKEN ?? loadCredentials(cfg.projectId, cfg.workspaceId)?.agentToken;
   if (!token) throw new Error('No agent key on this machine');
 
-  const call = async <T>(method: string, endpoint: string, body?: unknown): Promise<T> => {
+  const call = async <T>(method: string, endpoint: string, body?: unknown, timeoutMs = TIMEOUT_MS): Promise<T> => {
     const res = await fetch(`${cfg.hubUrl.replace(/\/+$/, '')}/api/v1${endpoint}`, {
       method,
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
       headers: {
         authorization: `Bearer ${token}`,
         ...(body ? { 'content-type': 'application/json' } : {}),
@@ -275,24 +275,34 @@ export async function runHook(input: HookInput, opts: GuardOptions = {}): Promis
     // Cursor reads both files; its own one answers in a format it fully supports.
     if (!opts.tool && tool === 'cursor' && hasGuard(path.join(root, HOOK_FILES.cursor))) continue;
     if (opts.strict && event.kind === 'after') continue;
-    if (strictBefore) {
+    try {
+      const hub = await connect(root);
+      const observation = hub.cfg.workspaceId ? hub.call('POST', '/hook-observations', {
+        client: !opts.tool && tool === 'claude' ? 'claude-compatible' : tool,
+        event: event.kind,
+        strict: Boolean(opts.strict),
+        memberId: hub.member,
+        agentId: hub.agentId,
+      }, 400).catch(() => undefined) : undefined;
       try {
-        return answer(await reserve(await connect(root), root, sessionId, edits));
-      } catch {
-        return deny('The Hub could not confirm the edit reservation. Check synapse doctor and retry.');
+        if (strictBefore) return answer(await reserve(hub, root, sessionId, edits));
+        if (event.kind === 'before') {
+          const verdict = await check(hub, root, sessionId, edits, tool);
+          if (verdict.kind !== 'clear') return answer(verdict);
+        } else if (event.kind === 'after') {
+          for (const file of new Set(edits.map((e) => e.file))) await claim(hub, root, sessionId, file);
+        } else {
+          const pulse = await hub.call<PulseData>('GET', '/pulse');
+          for (const wip of pulse.activeWips.filter((w) => w.sessionId === sessionId)) {
+            await hub.call('DELETE', `/wip/${wip.id}?sessionId=${encodeURIComponent(sessionId)}`);
+          }
+        }
+      } finally {
+        await observation;
       }
-    }
-    const hub = await connect(root);
-    if (event.kind === 'before') {
-      const verdict = await check(hub, root, sessionId, edits, tool);
-      if (verdict.kind !== 'clear') return answer(verdict);
-    } else if (event.kind === 'after') {
-      for (const file of new Set(edits.map((e) => e.file))) await claim(hub, root, sessionId, file);
-    } else {
-      const pulse = await hub.call<PulseData>('GET', '/pulse');
-      for (const wip of pulse.activeWips.filter((w) => w.sessionId === sessionId)) {
-        await hub.call('DELETE', `/wip/${wip.id}?sessionId=${encodeURIComponent(sessionId)}`);
-      }
+    } catch (err) {
+      if (strictBefore) return deny('The Hub could not confirm the edit reservation. Check synapse doctor and retry.');
+      throw err;
     }
   }
   return clear();
