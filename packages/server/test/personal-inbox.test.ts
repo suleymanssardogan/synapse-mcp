@@ -1,0 +1,42 @@
+import { expect, it } from 'vitest';
+import { createWorkspaceServer } from '@synapse-mcp/server';
+import { SqliteStorage } from '@synapse-mcp/storage-sqlite';
+
+it('identifies personal cross-repo handoffs and updates assignments with authorization and version checks', async () => {
+  const storage = new SqliteStorage();
+  const workspaceId = '1f4d483e-900c-4eba-acaf-af2131f65d99';
+  const adminToken = 'workspace-admin-fixture-1234';
+  const app = createWorkspaceServer({ storage, adminToken, agentToken: 'workspace-agent-fixture-1234', workspaceId,
+    name: 'Product', repos: ['api', 'web'] });
+  const join = (name: string) => {
+    const scope = `workspace:${workspaceId}`;
+    return storage.redeemInvite(scope, storage.createInvite(scope, name).code);
+  };
+  const first = join('Sam');
+  const second = join('Alex');
+  const bearer = (token: string) => ({ authorization: `Bearer ${token}` });
+  const inbox = async (token: string) => (await app.inject({ url: '/api/v1/workspace/inbox', headers: bearer(token) })).json();
+  const send = (toMember: string) => app.inject({ method: 'POST', url: '/repos/api/api/v1/handoffs', headers: bearer(second.token), payload: {
+    toRepo: 'web', toMember, toRole: 'frontend', fromAgent: 'api-agent', fromMemberId: 'Alex', title: 'Update checkout', summary: 'Handle the new response.',
+  } });
+  try {
+    expect((await send('Unknown')).statusCode).toBe(400);
+    const task = (await send('Sam')).json();
+    expect(task.assignee).toEqual({ id: first.member.id, name: 'Sam' });
+    expect((await inbox(first.token)).handoffs).toMatchObject([{ repo: 'web', to: 'Sam', assignedToMe: true }]);
+    expect((await inbox(second.token)).handoffs).toMatchObject([{ assignedToMe: false }]);
+    expect((await inbox(adminToken)).personal).toBe(false);
+
+    const change = (token: string, expectedVersion: number, memberId: string | null) => app.inject({
+      method: 'PATCH', url: `/repos/web/api/v1/handoffs/${task.id}/assignee`, headers: bearer(token), payload: { memberId, expectedVersion },
+    });
+    expect((await change(second.token, task.version, second.member.id)).statusCode).toBe(403);
+    expect((await change(adminToken, task.version, second.member.id)).statusCode).toBe(200);
+    expect((await change(adminToken, task.version, null)).statusCode).toBe(409);
+    expect((await inbox(second.token)).handoffs).toMatchObject([{ to: 'Alex', assignedToMe: true }]);
+    expect((await inbox(first.token)).handoffs).toMatchObject([{ assignedToMe: false }]);
+  } finally {
+    await app.close();
+    storage.close();
+  }
+});

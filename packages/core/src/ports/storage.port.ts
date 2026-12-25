@@ -124,6 +124,7 @@ export interface CreateHandoffInput {
   sessionId?: string;
   toRole: string;
   toAgentId?: string;
+  assignee?: Pick<TeamMember, 'id' | 'name'>;
   title: string;
   summary: string;
   snippet?: string;
@@ -307,6 +308,10 @@ export interface StoragePort extends GraphPort, TeamPort, InsightPort, WaitPort 
   removeContractSubscription(subscription: Omit<ContractSubscription, 'toRole'>): boolean;
 
   createHandoff(input: CreateHandoffInput): AgentHandoff;
+  assignHandoff(input: {
+    projectId: string; handoffId: string; expectedVersion: number;
+    assignee?: Pick<TeamMember, 'id' | 'name'>;
+  }): AgentHandoff;
   listOpenHandoffs(projectId: string, limit?: number): AgentHandoff[];
   listPrHandoffs(sourceRepo: string, sourcePr: string): AgentHandoff[];
   updateHandoff(input: UpdateHandoffInput): AgentHandoff;

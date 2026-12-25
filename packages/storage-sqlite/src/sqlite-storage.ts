@@ -1185,14 +1185,14 @@ export class SqliteStorage implements StoragePort {
         targetKind: 'handoff',
         targetId: id,
         payload: { toRole: input.toRole, toAgentId: input.toAgentId, title: input.title, fromProjectId: input.fromProjectId },
-        summary: `Handoff "${input.title}" from ${input.fromAgent} -> ${input.toAgentId ?? input.toRole}`,
+        summary: `Handoff "${input.title}" from ${input.fromAgent} -> ${input.assignee?.name ?? input.toAgentId ?? input.toRole}`,
       });
 
       this.db
         .prepare(
           `INSERT INTO handoffs
-           (id, project_id, sprint_id, story_ref, from_agent, from_member_id, to_role, to_agent_id, title, summary, snippet, related_files_json, dod_checklist_json, status, version, seq, idempotency_key, created_at, updated_at, from_project_id, from_contract_id, source_pr)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 1, ?, ?, ?, ?, ?, ?, ?)`,
+           (id, project_id, sprint_id, story_ref, from_agent, from_member_id, to_role, to_agent_id, title, summary, snippet, related_files_json, dod_checklist_json, status, version, seq, idempotency_key, created_at, updated_at, from_project_id, from_contract_id, source_pr, assignee_id, assignee_name)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -1215,6 +1215,8 @@ export class SqliteStorage implements StoragePort {
           input.fromProjectId ?? null,
           input.fromContractId ?? null,
           input.sourcePr ?? null,
+          input.assignee?.id ?? null,
+          input.assignee?.name ?? null,
         );
 
       this.saveIdempotency(input.projectId, kind, input.idempotencyKey, id);
@@ -1244,6 +1246,7 @@ export class SqliteStorage implements StoragePort {
         fromMemberId: input.fromMemberId,
         toRole: input.toRole,
         toAgentId: input.toAgentId,
+        assignee: input.assignee,
         title: input.title,
         summary: input.summary,
         snippet: input.snippet,
@@ -1256,6 +1259,27 @@ export class SqliteStorage implements StoragePort {
         createdAt: now,
         updatedAt: now,
       };
+    });
+  }
+
+  assignHandoff(input: Parameters<StoragePort['assignHandoff']>[0]): AgentHandoff {
+    return this.withTransaction(() => {
+      const current = this.getHandoff(input.projectId, input.handoffId);
+      if (!current) throw new NotFoundError('handoff', input.handoffId);
+      if (current.version !== input.expectedVersion) throw new ConcurrencyConflictError('handoff', current.id, input.expectedVersion);
+      if (current.status === 'done' || current.status === 'rejected') throw new VerificationGateError('Only open handoffs can be reassigned');
+      if (current.assignee?.id === input.assignee?.id) return current;
+      const now = nowIso();
+      const seq = this.appendAudit({
+        projectId: input.projectId, actorType: 'human', actorId: 'admin', action: 'handoff.reassigned',
+        targetKind: 'handoff', targetId: current.id,
+        payload: { assigneeId: input.assignee?.id },
+        summary: input.assignee ? `Assigned "${current.title}" to ${input.assignee.name}` : `Cleared the assignee of "${current.title}"`,
+      });
+      this.db.prepare(`UPDATE handoffs SET assignee_id = ?, assignee_name = ?, version = ?, seq = ?, updated_at = ?
+        WHERE project_id = ? AND id = ? AND version = ?`)
+        .run(input.assignee?.id ?? null, input.assignee?.name ?? null, current.version + 1, seq, now, input.projectId, current.id, current.version);
+      return this.getHandoff(input.projectId, current.id)!;
     });
   }
 
@@ -2080,6 +2104,7 @@ export class SqliteStorage implements StoragePort {
       fromMemberId: String(r.from_member_id),
       toRole: String(r.to_role),
       toAgentId: r.to_agent_id ? String(r.to_agent_id) : undefined,
+      assignee: r.assignee_id ? { id: String(r.assignee_id), name: String(r.assignee_name) } : undefined,
       title: String(r.title),
       summary: String(r.summary),
       snippet: r.snippet ? String(r.snippet) : undefined,

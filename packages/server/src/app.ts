@@ -160,6 +160,7 @@ const CreateHandoffBody = z.object({
   sessionId: z.string().optional(),
   toRole: z.string().min(1),
   toRepo: RepoIdSchema.optional(),
+  toMember: z.string().trim().min(1).max(128).optional(),
   sourcePr: PullRequestUrlSchema.optional(),
   toAgentId: z.string().optional(),
   title: z.string().min(1).max(200),
@@ -431,7 +432,7 @@ export function createWorkspaceServer(options: WorkspaceServerOptions): FastifyI
     }),
   }));
   app.get('/api/v1/workspace/inbox', { preHandler: authenticate }, async (req: AuthedRequest) =>
-    buildWorkspaceInbox(storage, repos, req.member?.name));
+    buildWorkspaceInbox(storage, repos, req.member));
   app.get('/api/v1/workspace/clients', { preHandler: authenticate }, async () => {
     const members = storage.listMembers(workspace.membershipScope);
     const membersById = new Set(members.map((member) => member.id));
@@ -950,19 +951,33 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
 
     // ---- Handoffs ----
     api.post('/handoffs', async (req: AuthedRequest, reply) => {
-      const { toRepo, ...body } = bindIdentity(req, CreateHandoffBody.parse(req.body));
+      const { toRepo, toMember, ...body } = bindIdentity(req, CreateHandoffBody.parse(req.body));
       const target = toRepo ?? projectId;
       const targetEvents = target === projectId ? events : workspace?.eventsByRepo.get(target);
       if (!targetEvents) return reply.status(404).send({ error: 'NOT_FOUND', message: 'Repository is not in this workspace' });
       if (body.sessionId && !ownsSession(req, body.sessionId)) return forbidden(reply, 'Session belongs to another member');
+      const assignee = toMember && workspace ? storage.listMembers(membershipScope).find((member) => member.name === toMember) : undefined;
+      if (toMember && !assignee) return reply.code(400).send({ error: 'VALIDATION_ERROR', message: 'Choose an active workspace member by name' });
       const record = storage.createHandoff({
         ...body,
         projectId: target,
+        assignee: assignee && { id: assignee.id, name: assignee.name },
         fromProjectId: target === projectId ? undefined : projectId,
         summary: privacy.sanitizeText(body.summary),
         snippet: privacy.sanitizeSnippet(body.snippet),
       });
       targetEvents.emit('event', { type: 'handoff.assigned', data: record });
+      return record;
+    });
+
+    if (workspace) api.patch('/handoffs/:id/assignee', { preHandler: requireAdmin }, async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const { memberId, expectedVersion } = z.object({ memberId: z.string().min(1).nullable(), expectedVersion: z.number().int().positive() }).parse(req.body);
+      const assignee = memberId ? storage.listMembers(membershipScope).find((member) => member.id === memberId) : undefined;
+      if (memberId && !assignee) return reply.code(400).send({ error: 'VALIDATION_ERROR', message: 'Choose an active workspace member' });
+      const record = storage.assignHandoff({ projectId, handoffId: id, expectedVersion,
+        assignee: assignee && { id: assignee.id, name: assignee.name } });
+      events.emit('event', { type: 'handoff.assigned', data: record });
       return record;
     });
 

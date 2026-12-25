@@ -265,4 +265,8 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       PRIMARY KEY(project_id, member_key, agent_id, client)
     );
   ` },
+  { version: 10, sql: `
+    ALTER TABLE handoffs ADD COLUMN assignee_id TEXT;
+    ALTER TABLE handoffs ADD COLUMN assignee_name TEXT;
+  ` },
 ];
