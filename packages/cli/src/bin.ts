@@ -22,6 +22,7 @@ import { TOOLS, SetupResult, parseTools, setupTools } from './tools.js';
 import { askForFile, collectFreed } from './wait.js';
 import { syncOnce } from './watch.js';
 import { addWorkspaceRepo, backupWorkspace, connectWorkspaceRepo, initWorkspace, inviteToWorkspace, joinWorkspace, listWorkspaceRepos, listWorkspaceSubscriptions, setWorkspaceSubscription, startWorkspace } from './workspace.js';
+import { workspacePrStatus } from './workspace-pr-status.js';
 
 function reportSetup(tools: readonly HookTool[], result: SetupResult): void {
   console.log(`Connected ${tools.join(', ')}. Written: ${result.written.join(', ') || 'nothing'}`);
@@ -156,6 +157,15 @@ workspace.command('subscriptions <url>')
   .action(async (url) => {
     const items = await listWorkspaceSubscriptions(url);
     for (const item of items) console.log(`${item.sourceRepo}\t${item.contractName}\t${item.targetRepo}\t${item.toRole}`);
+  });
+workspace.command('pr-status <url>')
+  .description('Preview the workspace status for a GitHub pull request')
+  .option('--remote <name>', 'Git remote for the PR base repository', 'origin')
+  .option('--publish', 'Post or update your Synapse status comment on GitHub')
+  .action(async (url, opts) => {
+    const cwd = findRepoRoot(process.cwd()) ?? process.cwd();
+    const result = await workspacePrStatus({ cwd, url, remote: opts.remote, publish: opts.publish });
+    console.log(result.commentUrl ?? result.markdown);
   });
 workspace.command('connect <url> <repo>')
   .description('Connect the current checkout and coding tools to a workspace repository')

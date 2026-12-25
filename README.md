@@ -192,6 +192,11 @@ To route breaking changes automatically after human approval, register each cons
 with a checklist after approval. Subscribed breaking changes require approval in every workflow profile.
 Use `synapse workspace subscriptions <url>` to list the subscriptions and `subscribe ... --remove` to remove one.
 
+From a connected checkout, `synapse workspace pr-status <GitHub PR URL>` previews active claims on the
+changed paths, linked approvals, and cross-repo handoff status. It uses your authenticated GitHub CLI and
+checks that the PR belongs to the checkout's Git remote. Add `--publish` to post or update your Synapse PR
+comment. Use `--remote upstream` when upstream is the PR's base repository.
+
 Run `synapse workspace add <repo>` on the host and restart the Hub to serve a new repository. Use
 `synapse workspace backup` to back up the workspace database, or `--db <path>` for a custom database path.
 The workspace manifest contains no keys. To bring in existing data, stop the standalone Hub, take a backup,

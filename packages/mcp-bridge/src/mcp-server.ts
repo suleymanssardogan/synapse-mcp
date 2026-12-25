@@ -125,6 +125,7 @@ export function createSynapseMcpServer(bridge: BridgeService): McpServer {
     {
       toRole: z.string().min(1),
       toRepo: z.string().optional().describe('Destination workspace repository ID. Related paths are relative to this repository.'),
+      sourcePr: z.string().optional().describe('GitHub pull request URL for this handoff'),
       toAgentId: z.string().optional(),
       title: z.string().min(1).max(200),
       summary: z.string().min(1).max(2000),

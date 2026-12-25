@@ -297,12 +297,14 @@ export interface StoragePort extends GraphPort, TeamPort, InsightPort, WaitPort 
 
   proposeContract(input: ProposeContractInput): ApiContract;
   getContract(projectId: string, id: string): ApiContract | undefined;
+  listPrContracts(projectId: string, sourcePr: string): ApiContract[];
   listContractSubscriptions(): ContractSubscription[];
   saveContractSubscription(subscription: ContractSubscription): void;
   removeContractSubscription(subscription: Omit<ContractSubscription, 'toRole'>): boolean;
 
   createHandoff(input: CreateHandoffInput): AgentHandoff;
   listOpenHandoffs(projectId: string, limit?: number): AgentHandoff[];
+  listPrHandoffs(sourceRepo: string, sourcePr: string): AgentHandoff[];
   updateHandoff(input: UpdateHandoffInput): AgentHandoff;
   getHandoff(projectId: string, id: string): AgentHandoff | undefined;
 
