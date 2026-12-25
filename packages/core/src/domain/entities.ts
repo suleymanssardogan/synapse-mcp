@@ -73,7 +73,10 @@ export const PullRequestUrlSchema = z.string().trim()
 export const WorkspacePrStatusSchema = z.object({
   claims: z.array(z.object({ file: z.string(), member: z.string(), branch: z.string() })),
   approvals: z.array(z.string()),
-  handoffs: z.array(z.object({ repo: RepoIdSchema, title: z.string(), status: HandoffStatusSchema })),
+  handoffs: z.array(z.object({
+    repo: RepoIdSchema, title: z.string(), status: HandoffStatusSchema,
+    checklist: z.object({ verified: z.number().int().nonnegative(), total: z.number().int().nonnegative(), next: z.string().optional() }).optional(),
+  })),
 });
 export type WorkspacePrStatus = z.infer<typeof WorkspacePrStatusSchema>;
 export const HookObservationSchema = z.object({

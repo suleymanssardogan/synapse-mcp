@@ -15,10 +15,27 @@ export function formatWorkspacePrStatus(status: WorkspacePrStatus): string {
     ...(rows.length ? [] : ['None']), '',
   ];
   const claims = [...new Set(status.claims.map((claim) => `${display(claim.file)} · ${display(claim.member)} · ${display(claim.branch)}`))];
+  const labels = { open: 'Waiting', in_progress: 'In progress', pending_approval: 'Awaiting sign-off', done: 'Complete', rejected: 'Rejected' };
+  const byRepo = new Map<string, WorkspacePrStatus['handoffs']>();
+  for (const task of status.handoffs) byRepo.set(task.repo, [...(byRepo.get(task.repo) ?? []), task]);
+  const readiness = [...byRepo].sort(([a], [b]) => a.localeCompare(b)).map(([repo, tasks]) => {
+    const done = tasks.filter((task) => task.status === 'done').length;
+    const remaining = Object.entries(labels).flatMap(([key, label]) => {
+      const count = key === 'done' ? 0 : tasks.filter((task) => task.status === key).length;
+      return count ? [`${count} ${label.toLowerCase()}`] : [];
+    });
+    return [`${display(repo)} · ${done}/${tasks.length} handoffs complete`, ...remaining].join(' · ');
+  });
+  const handoffs = status.handoffs.map((task) => {
+    const progress = task.checklist?.total ? `${task.checklist.verified}/${task.checklist.total} checks complete` : undefined;
+    const next = task.status !== 'done' && task.checklist?.next ? `Next — ${display(task.checklist.next)}` : undefined;
+    return [display(task.repo), display(task.title), labels[task.status], progress, next].filter(Boolean).join(' · ');
+  });
   return ['## Synapse workspace status', '',
     ...section('Active claims on changed paths', claims),
     ...section('Pending contract approvals', status.approvals.map(display)),
-    ...section('Related repository handoffs', status.handoffs.map((task) => `${display(task.repo)} · ${display(task.title)} · ${display(task.status)}`)),
+    ...section('Consumer handoff readiness', readiness),
+    ...section('Related repository handoffs', handoffs),
   ].join('\n');
 }
 

@@ -207,6 +207,7 @@ From a connected checkout, `synapse workspace pr-status <GitHub PR URL>` preview
 changed paths, linked approvals, and cross-repo handoff status. It uses your authenticated GitHub CLI and
 checks that the PR belongs to the checkout's Git remote. Add `--publish` to post or update your Synapse PR
 comment. Use `--remote upstream` when upstream is the PR's base repository.
+The comment groups handoff completion by consumer repo and shows the remaining checklist work for each linked task.
 
 The workspace **Clients** view shows the latest hook report accepted by the Hub for each repo, member,
 agent, and client. A report includes the hook event, mode, and server time. Claude Code and Copilot's shared
