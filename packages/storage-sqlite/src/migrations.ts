@@ -236,4 +236,16 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
   { version: 4, sql: MIGRATION_004_WIP_SYMBOLS },
   { version: 5, sql: MIGRATION_005_WAITS },
   { version: 6, sql: 'ALTER TABLE handoffs ADD COLUMN from_project_id TEXT;' },
+  { version: 7, sql: `
+    ALTER TABLE contracts ADD COLUMN source_pr TEXT;
+    ALTER TABLE handoffs ADD COLUMN source_pr TEXT;
+    ALTER TABLE handoffs ADD COLUMN from_contract_id TEXT;
+    CREATE TABLE contract_subscriptions (
+      source_repo TEXT NOT NULL,
+      contract_name TEXT NOT NULL,
+      target_repo TEXT NOT NULL,
+      to_role TEXT NOT NULL,
+      PRIMARY KEY (source_repo, contract_name, target_repo)
+    );
+  ` },
 ];

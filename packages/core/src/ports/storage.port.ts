@@ -6,6 +6,7 @@ import {
   BlastRadiusOptions,
   BlastRadiusResult,
   ConflictInfo,
+  ContractSubscription,
   DecisionRecord,
   DodItem,
   GraphEdge,
@@ -98,6 +99,7 @@ export interface ProposeContractInput {
   storyRef?: string;
   name: string;
   contractVersion: string;
+  sourcePr?: string;
   kind: 'rest' | 'graphql' | 'rpc' | 'type' | 'event';
   breaking?: boolean;
   schema: string;
@@ -111,6 +113,8 @@ export interface ProposeContractInput {
 export interface CreateHandoffInput {
   projectId: string;
   fromProjectId?: string;
+  fromContractId?: string;
+  sourcePr?: string;
   sprintId?: string;
   storyRef?: string;
   fromAgent: string;
@@ -293,6 +297,9 @@ export interface StoragePort extends GraphPort, TeamPort, InsightPort, WaitPort 
 
   proposeContract(input: ProposeContractInput): ApiContract;
   getContract(projectId: string, id: string): ApiContract | undefined;
+  listContractSubscriptions(): ContractSubscription[];
+  saveContractSubscription(subscription: ContractSubscription): void;
+  removeContractSubscription(subscription: Omit<ContractSubscription, 'toRole'>): boolean;
 
   createHandoff(input: CreateHandoffInput): AgentHandoff;
   listOpenHandoffs(projectId: string, limit?: number): AgentHandoff[];
@@ -304,6 +311,10 @@ export interface StoragePort extends GraphPort, TeamPort, InsightPort, WaitPort 
 
   listPendingApprovals(projectId: string): PendingApprovalItem[];
   decideApproval(input: ApprovalDecisionInput): DecisionRecord | ApiContract | AgentHandoff;
+  decideWorkspaceApproval(input: ApprovalDecisionInput, repos: readonly string[]): {
+    approval: DecisionRecord | ApiContract | AgentHandoff;
+    handoffs: AgentHandoff[];
+  };
 
   getPulse(projectId: string, sinceSeq?: number, sprintId?: string): PulseData;
   queryContext(projectId: string, query: string, limit?: number): ContextSearchResult;

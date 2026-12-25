@@ -342,6 +342,7 @@ function openHandoff(item) {
   return showSheet(item.title, () => request(prefix, `/context/handoff/${encodeURIComponent(item.id)}`), (task) => [
     el('p', { class: 'soft' }, `${task.fromProjectId ? `${task.fromProjectId} → ` : ''}${item.repo} · ${task.toAgentId ?? task.toRole}`),
     el('p', {}, task.summary),
+    ...(task.sourcePr ? [el('a', { href: task.sourcePr, rel: 'noreferrer', target: '_blank' }, 'Source pull request')] : []),
     ...(task.dodChecklist.length ? [el('ul', {}, ...task.dodChecklist.map((check) => el('li', {},
       check.item, el('span', { class: 'badge' }, check.verified ? 'Done' : 'Open'))))] : []),
   ]);

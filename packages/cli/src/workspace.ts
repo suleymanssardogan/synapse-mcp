@@ -3,7 +3,7 @@ import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
-  PrivacyMode, PrivacyModeSchema, RepoIdSchema, SynapseConfigSchema, SynapseCredentialsSchema,
+  ContractSubscription, ContractSubscriptionSchema, PrivacyMode, PrivacyModeSchema, RepoIdSchema, SynapseConfigSchema, SynapseCredentialsSchema,
   WorkflowProfile, WorkflowProfileSchema, WorkspaceIdSchema, WorkspaceReposSchema,
 } from '@synapse-mcp/core';
 import { createWorkspaceServer, notifierFromEnv, parseSummaryTime } from '@synapse-mcp/server';
@@ -39,9 +39,9 @@ function hubBase(input: string): string {
   return url.href.replace(/\/+$/, '');
 }
 
-async function request<T>(url: string, endpoint: string, schema: z.ZodType<T>, options: { token?: string; body?: object } = {}): Promise<T> {
+async function request<T>(url: string, endpoint: string, schema: z.ZodType<T>, options: { token?: string; body?: object; method?: 'DELETE' } = {}): Promise<T> {
   const res = await fetch(`${url}${endpoint}`, {
-    method: options.body ? 'POST' : 'GET',
+    method: options.method ?? (options.body ? 'POST' : 'GET'),
     headers: {
       ...(options.token ? { authorization: `Bearer ${options.token}` } : {}),
       ...(options.body ? { 'content-type': 'application/json' } : {}),
@@ -155,6 +155,22 @@ export async function listWorkspaceRepos(input: string) {
   const workspace = await request(url, '/api/v1/workspace', WorkspaceIndex, { token });
   if (workspace.workspaceId !== workspaceId) throw new Error('The workspace changed while listing repositories.');
   return workspace;
+}
+
+export async function listWorkspaceSubscriptions(input: string) {
+  const url = hubBase(input);
+  const { workspaceId } = await request(url, '/health', WorkspaceIdentity);
+  const token = resolveToken({ projectId: url, workspaceId }, 'agent');
+  return request(url, '/api/v1/workspace/subscriptions', z.array(ContractSubscriptionSchema), { token });
+}
+
+export async function setWorkspaceSubscription(input: string, item: ContractSubscription, remove = false) {
+  const url = hubBase(input);
+  const { workspaceId } = await request(url, '/health', WorkspaceIdentity);
+  const token = resolveToken({ projectId: url, workspaceId }, 'admin');
+  const body = ContractSubscriptionSchema.parse(item);
+  if (remove) return request(url, '/api/v1/workspace/subscriptions', z.object({ removed: z.boolean() }), { token, body, method: 'DELETE' });
+  return request(url, '/api/v1/workspace/subscriptions', ContractSubscriptionSchema, { token, body });
 }
 
 export async function connectWorkspaceRepo(opts: { cwd: string; url: string; repo: string; adapters?: IdeAdapter[] }) {

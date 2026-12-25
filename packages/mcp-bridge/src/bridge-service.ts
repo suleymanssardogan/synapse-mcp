@@ -321,6 +321,7 @@ export class BridgeService {
   async proposeContract(params: {
     name: string;
     contractVersion: string;
+    sourcePr?: string;
     kind: 'rest' | 'graphql' | 'rpc' | 'type' | 'event';
     breaking?: boolean;
     schema: string;

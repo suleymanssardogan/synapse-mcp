@@ -186,6 +186,12 @@ To hand an API change to a client team, call `send_agent_handoff` from the `api`
 a summary of the change, and a Definition of Done. `relatedFiles` refer to paths in `web`. The task appears in
 the destination's Handoffs view and MCP pulse with `api` as the source. Omit `toRepo` for an ordinary local handoff.
 
+To route breaking changes automatically after human approval, register each consumer with
+`synapse workspace subscribe <url> api "GET /orders" web --role frontend`. Use the same contract name in
+`propose_contract` and include its GitHub `sourcePr` URL when available. Each subscribed repo gets one task
+with a checklist after approval. Subscribed breaking changes require approval in every workflow profile.
+Use `synapse workspace subscriptions <url>` to list the subscriptions and `subscribe ... --remove` to remove one.
+
 Run `synapse workspace add <repo>` on the host and restart the Hub to serve a new repository. Use
 `synapse workspace backup` to back up the workspace database, or `--db <path>` for a custom database path.
 The workspace manifest contains no keys. To bring in existing data, stop the standalone Hub, take a backup,
