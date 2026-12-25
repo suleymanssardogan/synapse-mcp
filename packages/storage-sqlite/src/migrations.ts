@@ -281,4 +281,5 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
     CREATE INDEX idx_file_queue_order ON file_queue(project_id, file, id);
   ` },
   { version: 12, sql: 'ALTER TABLE handoffs ADD COLUMN work_branch TEXT;' },
+  { version: 13, sql: 'CREATE INDEX idx_audit_project_timestamp ON audit_events(project_id, timestamp);' },
 ];

@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { registerDashboard } from './dashboard.js';
 import { buildOverview, findFileConflicts } from './overview.js';
 import { buildWorkspaceInbox } from './inbox.js';
+import { buildWorkspaceNotices, noticePreferenceKey } from './workspace-notices.js';
 import { buildSummary, dueSummary } from './summary.js';
 import { Notify, describeFreed } from './notify.js';
 import {
@@ -383,6 +384,22 @@ function registerPackage(app: FastifyInstance, teamPackage: HubServerOptions['te
   });
 }
 
+function streamEvents(req: AuthedRequest, reply: FastifyReply, streams: EventEmitter[], connected: object, details: boolean): void {
+  reply.hijack();
+  reply.raw.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+  reply.raw.write(`event: connected\ndata: ${JSON.stringify(connected)}\n\n`);
+  const onEvent = (event: { type: string; data: unknown }) => {
+    if (reply.raw.writableEnded) return;
+    if (event.type === 'member.revoked' && req.member?.id === (event.data as { id: string }).id) {
+      reply.raw.end();
+      return;
+    }
+    reply.raw.write(details ? `event: ${event.type}\ndata: ${JSON.stringify(event.data)}\n\n` : 'event: changed\ndata: {}\n\n');
+  };
+  for (const stream of streams) stream.on('event', onEvent);
+  reply.raw.once('close', () => { for (const stream of streams) stream.off('event', onEvent); });
+}
+
 export function createHubServer(options: HubServerOptions): FastifyInstance {
   if (options.storage.getWorkspaceId()) throw new Error('Use the workspace Hub to open this database');
   const app = createServer(options);
@@ -433,6 +450,19 @@ export function createWorkspaceServer(options: WorkspaceServerOptions): FastifyI
   }));
   app.get('/api/v1/workspace/inbox', { preHandler: authenticate }, async (req: AuthedRequest) =>
     buildWorkspaceInbox(storage, repos, req.member));
+  app.get('/api/v1/workspace/events', { preHandler: authenticate }, async (req: AuthedRequest, reply) =>
+    streamEvents(req, reply, [...workspace.eventsByRepo.values()], { workspaceId: id }, false));
+  app.get('/api/v1/workspace/notifications', { preHandler: authenticate }, async (req: AuthedRequest, reply) => {
+    if (!req.member) return forbidden(reply, 'Use your personal workspace key to see notifications');
+    return buildWorkspaceNotices(storage, repos, workspace.membershipScope, req.member);
+  });
+  app.put('/api/v1/workspace/notification-preferences', { preHandler: authenticate }, async (req: AuthedRequest, reply) => {
+    if (!req.member) return forbidden(reply, 'Use your personal workspace key to change preferences');
+    const body = z.object({ repo: RepoIdSchema, mode: z.enum(['instant', 'daily']) }).parse(req.body);
+    if (!repos.includes(body.repo)) return reply.code(404).send({ error: 'NOT_FOUND', message: 'Repository is not in this workspace' });
+    storage.setHubState(workspace.membershipScope, noticePreferenceKey(req.member.id, body.repo), body.mode);
+    return body;
+  });
   app.get('/api/v1/workspace/clients', { preHandler: authenticate }, async () => {
     const members = storage.listMembers(workspace.membershipScope);
     const membersById = new Set(members.map((member) => member.id));
@@ -1161,29 +1191,7 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
     });
 
     // ---- SSE Live Event Stream ----
-    api.get('/events', async (req: AuthedRequest, reply) => {
-      reply.hijack();
-      reply.raw.writeHead(200, {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        Connection: 'keep-alive',
-      });
-      reply.raw.write(`event: connected\ndata: ${JSON.stringify({ projectId })}\n\n`);
-
-      const onEvent = (evt: { type: string; data: unknown }) => {
-        if (evt.type === 'member.revoked' && req.member?.id === (evt.data as { id: string }).id) {
-          events.off('event', onEvent);
-          reply.raw.end();
-          return;
-        }
-        reply.raw.write(`event: ${evt.type}\ndata: ${JSON.stringify(evt.data)}\n\n`);
-      };
-      events.on('event', onEvent);
-
-      reply.raw.on('close', () => {
-        events.off('event', onEvent);
-      });
-    });
+    api.get('/events', async (req: AuthedRequest, reply) => streamEvents(req, reply, [events], { projectId }, true));
   }, { prefix: '/api/v1' });
 
 }

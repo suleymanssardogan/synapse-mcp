@@ -279,6 +279,8 @@ export interface TeamActivity {
 
 export interface InsightPort {
   getActivity(projectId: string, sinceIso: string): TeamActivity;
+  recentNoticeEvents(projectId: string, sinceIso: string): Array<Pick<AuditEvent, 'seq' | 'timestamp' | 'summary'>>;
+  noticeDigest(projectId: string, sinceIso: string, untilIso: string): Array<{ action: string; count: number }>;
   /** Small values the hub must remember across restarts. */
   getHubState(projectId: string, key: string): string | undefined;
   setHubState(projectId: string, key: string, value: string): void;

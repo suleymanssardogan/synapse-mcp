@@ -104,10 +104,14 @@ it('shares one member key across repos, isolates strict leases, and routes an MC
 
     const { members } = (await app.inject({ url: '/repos/web/api/v1/overview', headers })).json();
     expect(members).toMatchObject([{ name: 'sam' }]);
-    const streamResponse = await fetch(`${url}/repos/api/api/v1/events`, { headers, signal: AbortSignal.timeout(2500) });
+    const streamResponse = await fetch(`${url}/api/v1/workspace/events`, { headers, signal: AbortSignal.timeout(2500) });
     const reader = streamResponse.body!.getReader();
     try {
       expect(Buffer.from((await reader.read()).value!).toString()).toContain('event: connected');
+      const activity = await app.inject({ method: 'POST', url: '/repos/web/api/v1/warnings', headers,
+        payload: { memberId: 'sam', file: 'src/refresh.ts', holders: ['teammate'] } });
+      expect(activity.statusCode).toBe(200);
+      expect(Buffer.from((await reader.read()).value!).toString()).toBe('event: changed\ndata: {}\n\n');
       expect((await app.inject({ method: 'DELETE', url: `/repos/web/api/v1/members/${members[0].id}`, headers: adminHeaders })).statusCode).toBe(200);
       expect((await reader.read()).done).toBe(true);
     } finally {

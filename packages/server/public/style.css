@@ -52,6 +52,7 @@ section{animation:in .35s var(--ease)}
 #inbox-scope [aria-pressed="true"]{background:var(--ink);color:var(--bg)}
 .handoff-check{display:flex;align-items:center;gap:8px;margin:8px 0}
 .handoff-check input{width:auto}
+.notice-setting{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:8px 0}
 select.chip{font:inherit;color:inherit;max-width:min(220px,45vw)}
 .card,.person,.col article,details{background:var(--card);border:1px solid var(--line);border-radius:20px;box-shadow:var(--shadow)}
 .card.conflict{display:flex;flex-wrap:wrap;gap:14px;align-items:center;justify-content:space-between;padding:18px 22px;margin-bottom:14px;box-shadow:0 0 0 4px var(--warn-glow),0 10px 40px var(--warn-glow);border-color:transparent}
