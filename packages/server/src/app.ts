@@ -724,7 +724,11 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
       const approvals = storage.listPrContracts(projectId, input.sourcePr).filter((contract) => contract.status === 'pending_approval')
         .map((contract) => `${contract.name}@${contract.contractVersion}`);
       const handoffs = storage.listPrHandoffs(projectId, input.sourcePr).filter((task) => workspace.eventsByRepo.has(task.projectId))
-        .map((task) => ({ repo: task.projectId, title: task.title, status: task.status }));
+        .map((task) => ({ repo: task.projectId, title: task.title, status: task.status, checklist: {
+          verified: task.dodChecklist.filter((item) => item.verified).length,
+          total: task.dodChecklist.length,
+          next: task.dodChecklist.find((item) => !item.verified)?.item,
+        } }));
       return { claims, approvals, handoffs };
     });
 

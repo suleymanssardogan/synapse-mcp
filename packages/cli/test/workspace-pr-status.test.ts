@@ -3,10 +3,20 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { expect, it, vi } from 'vitest';
-import { configureProject, workspacePrStatus } from '@synapse-mcp/cli';
+import { configureProject, formatWorkspacePrStatus, workspacePrStatus } from '@synapse-mcp/cli';
 import { SynapseConfigSchema } from '@synapse-mcp/core';
 import { createWorkspaceServer } from '@synapse-mcp/server';
 import { SqliteStorage } from '@synapse-mcp/storage-sqlite';
+
+it('summarizes repository handoffs and names the next unchecked task', () => {
+  const markdown = formatWorkspacePrStatus({ claims: [], approvals: [], handoffs: [
+    { repo: 'web', title: 'Adapt checkout', status: 'done', checklist: { verified: 2, total: 2 } },
+    { repo: 'mobile', title: 'Adapt checkout', status: 'in_progress', checklist: { verified: 1, total: 2, next: 'Run mobile tests' } },
+  ] });
+  expect(markdown).toContain('web · 1/1 handoffs complete');
+  expect(markdown).toContain('mobile · 0/1 handoffs complete · 1 in progress');
+  expect(markdown).toContain('1/2 checks complete · Next — Run mobile tests');
+});
 
 it('previews renamed paths and updates only the authenticated author’s Synapse PR comment', async () => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'synapse-pr-status-'));
