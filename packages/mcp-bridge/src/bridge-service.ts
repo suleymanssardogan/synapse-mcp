@@ -342,6 +342,7 @@ export class BridgeService {
 
   async sendAgentHandoff(params: {
     toRole: string;
+    toRepo?: string;
     toAgentId?: string;
     title: string;
     summary: string;

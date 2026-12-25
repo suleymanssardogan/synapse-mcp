@@ -19,6 +19,7 @@
     "build": "tsc -b"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.6.1",
     "@synapse-mcp/core": "*",
     "@synapse-mcp/server": "*",
     "@synapse-mcp/storage-sqlite": "*",

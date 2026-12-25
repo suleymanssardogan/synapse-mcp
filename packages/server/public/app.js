@@ -6,6 +6,9 @@ let me;
 let data;
 let stream;
 let timer;
+let workspace;
+let selectedRepo;
+let navigation = 0;
 
 function el(tag, attrs = {}, ...kids) {
   const node = document.createElement(tag);
@@ -19,8 +22,10 @@ function el(tag, attrs = {}, ...kids) {
 const empty = (text) => el('p', { class: 'empty' }, text);
 const fill = (id, nodes, fallback) => $(id).replaceChildren(...(nodes.length ? nodes : [empty(fallback)]));
 
-async function api(path, options = {}) {
-  const res = await fetch(`/api/v1${path}`, {
+const repoPrefix = () => selectedRepo ? `/repos/${encodeURIComponent(selectedRepo)}` : '';
+
+async function request(prefix, path, options = {}) {
+  const res = await fetch(`${prefix}/api/v1${path}`, {
     ...options,
     headers: {
       authorization: `Bearer ${token}`,
@@ -35,28 +40,42 @@ async function api(path, options = {}) {
   }
   return body;
 }
+const api = (path, options) => request(repoPrefix(), path, options);
 
 function showGate(message = '') {
+  navigation++;
   stream?.abort();
   clearInterval(timer);
   sessionStorage.removeItem('synapse-token');
+  workspace = undefined;
+  selectedRepo = undefined;
+  $('main').inert = false;
+  $('team-btn').disabled = false;
   $('app').hidden = true;
   $('gate').hidden = false;
   $('gate-error').textContent = message;
 }
 
 async function start() {
+  const page = ++navigation;
   try {
+    workspace = await request('', '/workspace').catch((err) => {
+      if (err.status === 404) return;
+      throw err;
+    });
+    const lastRepo = workspace && sessionStorage.getItem(`synapse-repo-${workspace.workspaceId}`);
+    selectedRepo = workspace?.repos.find((repo) => repo.id === lastRepo)?.id ?? workspace?.repos[0]?.id;
     me = await api('/me');
     await refresh();
   } catch (err) {
-    showGate(err.status === 401 ? 'That key was not accepted. Check it and try again.' : err.message);
+    if (page === navigation) showGate(err.status === 401 ? 'That key was not accepted. Check it and try again.' : err.message);
     return;
   }
+  if (page !== navigation) return;
   sessionStorage.setItem('synapse-token', token);
   $('gate').hidden = true;
   $('app').hidden = false;
-  $('project').textContent = me.projectId;
+  $('project').textContent = workspace?.name ?? me.projectId;
   $('team-btn').hidden = me.role !== 'admin';
   showView('now');
   listen();
@@ -64,7 +83,13 @@ async function start() {
 }
 
 async function refresh() {
-  data = await api('/overview');
+  const page = navigation;
+  const [overview, updatedWorkspace] = await Promise.all([
+    api('/overview'), workspace && request('', '/workspace'),
+  ]);
+  if (page !== navigation) return;
+  data = overview;
+  workspace = updatedWorkspace;
   render();
 }
 const safeRefresh = () =>
@@ -84,7 +109,7 @@ async function listen() {
   const { signal } = stream;
   while (!signal.aborted) {
     try {
-      const res = await fetch('/api/v1/events', { headers: { authorization: `Bearer ${token}` }, signal });
+      const res = await fetch(`${repoPrefix()}/api/v1/events`, { headers: { authorization: `Bearer ${token}` }, signal });
       if (!res.ok) throw new Error('stream refused');
       setLink(true);
       const reader = res.body.getReader();
@@ -113,6 +138,7 @@ const fileChip = (file, hot, symbols) =>
 function render() {
   const hot = new Set(data.conflicts.map((c) => c.file));
   announce();
+  renderRepositories();
   renderNow(hot);
   renderApprovals();
   renderBoard();
@@ -120,6 +146,51 @@ function render() {
   renderMembers();
   $('n-review').textContent = data.pendingApprovals.length || '';
   movePill();
+}
+
+function renderRepositories() {
+  $('repo-picker').hidden = !workspace;
+  $('repo-summary').hidden = !workspace;
+  if (!workspace) return;
+  const select = $('repo-select');
+  const ids = workspace.repos.map((repo) => repo.id);
+  if ([...select.options].map((option) => option.value).join() !== ids.join()) {
+    select.replaceChildren(...ids.map((id) => el('option', { value: id }, id)));
+  }
+  select.value = selectedRepo;
+  $('repo-cards').replaceChildren(...workspace.repos.map((repo) => el('button', {
+    class: 'repo-card', 'aria-pressed': String(repo.id === selectedRepo), onclick: () => chooseRepo(repo.id),
+  }, el('strong', {}, repo.id), el('span', {},
+    `${repo.activeClaims} active · ${repo.conflicts} overlaps · ${repo.pendingApprovals} to review`,
+  ))));
+}
+
+async function chooseRepo(id) {
+  if (id === selectedRepo || !workspace?.repos.some((repo) => repo.id === id)) return;
+  const page = ++navigation;
+  stream?.abort();
+  selectedRepo = id;
+  sessionStorage.setItem(`synapse-repo-${workspace.workspaceId}`, id);
+  known = undefined;
+  knownFree = undefined;
+  setLink(false);
+  $('main').inert = true;
+  $('team-btn').disabled = true;
+  for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close();
+  try {
+    const selected = await api('/me');
+    if (page !== navigation) return;
+    me = selected;
+    await refresh();
+    if (page === navigation) listen();
+  } catch (err) {
+    if (page === navigation) showGate(err.message);
+  } finally {
+    if (page === navigation) {
+      $('main').inert = false;
+      $('team-btn').disabled = false;
+    }
+  }
 }
 
 function headline() {
@@ -283,7 +354,7 @@ function renderBoard() {
     return el('div', { class: 'col' }, el('h2', {}, `${title} · ${items.length}`),
       ...(items.length ? items.map((h) => el('article', {},
         el('b', {}, h.title),
-        el('div', { class: 'soft' }, `${label(h.fromMemberId)} to ${h.toRole}`),
+        el('div', { class: 'soft' }, `${label(h.fromMemberId)}${h.fromProjectId ? ` from ${h.fromProjectId}` : ''} to ${h.toRole}`),
         el('p', {}, h.summary),
         h.dodChecklist.length ? el('small', { class: 'soft' }, `${h.dodChecklist.filter((d) => d.verified).length} of ${h.dodChecklist.length} checks done`) : null)) : [empty('Empty')]));
   }));
@@ -339,6 +410,7 @@ $('gate').addEventListener('submit', (e) => {
   start();
 });
 $('leave').addEventListener('click', () => showGate());
+$('repo-select').addEventListener('change', (e) => chooseRepo(e.target.value));
 $('team-btn').addEventListener('click', () => $('team').showModal());
 for (const button of document.querySelectorAll('[data-close]')) {
   button.addEventListener('click', () => button.closest('dialog').close());
@@ -365,7 +437,7 @@ $('invite').addEventListener('submit', async (e) => {
     const res = await api('/invites', { method: 'POST', body: JSON.stringify({ name: $('invite-name').value.trim() }) });
     const local = ['127.0.0.1', 'localhost'].includes(location.hostname);
     const url = local ? 'http://<your-network-ip>:' + location.port : location.origin;
-    const join = `synapse join ${url} ${res.code}`;
+    const join = workspace ? `synapse workspace join "${url}" ${res.code}` : `synapse join ${url} ${res.code}`;
     const offersPackage = await fetch('/synapse.tgz', { method: 'HEAD' }).then((r) => r.ok, () => false);
     $('invite-out').textContent = offersPackage ? `npm install -g ${url}/synapse.tgz && ${join}` : join;
   } catch (err) {

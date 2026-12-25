@@ -35,6 +35,7 @@ import {
   PulseData,
   RegisterSessionInput,
   ReleaseWipInput,
+  ReserveWipResult,
   ShareLessonInput,
   SharedLesson,
   StoragePort,
@@ -89,6 +90,18 @@ export class SqliteStorage implements StoragePort {
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.runMigrations();
+  }
+
+  bindWorkspace(workspaceId: string): void {
+    this.withTransaction(() => {
+      const owner = this.getWorkspaceId();
+      if (owner && owner !== workspaceId) throw new Error('This database belongs to another workspace');
+      if (!owner) this.setHubState(':workspace', 'owner', workspaceId);
+    });
+  }
+
+  getWorkspaceId(): string | undefined {
+    return this.getHubState(':workspace', 'owner');
   }
 
   private runMigrations(): void {
@@ -476,6 +489,16 @@ export class SqliteStorage implements StoragePort {
   }
 
   claimWip(input: ClaimWipInput): ClaimWipResult {
+    return this.acquireWip(input, false);
+  }
+
+  reserveWip(input: ClaimWipInput): ReserveWipResult {
+    return this.acquireWip(input, true);
+  }
+
+  private acquireWip(input: ClaimWipInput, reserve: false): ClaimWipResult;
+  private acquireWip(input: ClaimWipInput, reserve: true): ReserveWipResult;
+  private acquireWip(input: ClaimWipInput, reserve: boolean): ClaimWipResult | ReserveWipResult {
     const profile = input.workflowProfile ?? 'balanced';
     const policy = getWorkflowPolicy(profile);
     if (policy.requireStoryRefOnWip && !input.storyRef) {
@@ -492,7 +515,37 @@ export class SqliteStorage implements StoragePort {
     return this.withTransaction(() => {
       this.expireStaleWips(input.projectId);
       const symbols = normalizeSymbols(input.symbols, normalizedFiles);
-      const conflicts = this.findConflicts(input.projectId, input.sessionId, { files: normalizedFiles, symbols });
+      const active = this.listActiveWips(input.projectId);
+      const scope = { files: normalizedFiles, symbols };
+      const conflicts = this.findConflicts(input.sessionId, scope, active);
+      const nearby = reserve ? active.filter((wip) => wip.sessionId !== input.sessionId).flatMap((wip) =>
+        overlapsBetween(scope, wip).filter((overlap) => overlap.level === 'nearby').map(({ file }) => ({
+          file, memberId: wip.memberId, branch: wip.branch, intent: wip.intent,
+        })),
+      ) : [];
+      if (reserve) {
+        if (conflicts.length > 0) {
+          const deadlines = new Map(active.map((wip) => [wip.id, wip.expiresAt]));
+          return {
+            claim: null,
+            conflicts: conflicts.map((conflict) => ({ ...conflict, expiresAt: deadlines.get(conflict.conflictingClaimId)! })),
+          };
+        }
+        if (!this.getSessionOwner(input.projectId, input.sessionId)) {
+          this.registerSession({ ...input, role: 'developer' });
+        }
+        this.heartbeatSession(input.projectId, input.sessionId);
+        const existing = active.find((wip) =>
+          wip.sessionId === input.sessionId && wip.branch === input.branch
+          && wip.files.length === normalizedFiles.length && normalizedFiles.every((file) =>
+            wip.files.includes(file) && JSON.stringify(wip.symbols?.[file]) === JSON.stringify(symbols?.[file]),
+          ),
+        );
+        if (existing) {
+          const refreshed = this.listActiveWips(input.projectId).find((wip) => wip.id === existing.id);
+          if (refreshed) return { claim: refreshed, conflicts, nearby, created: false };
+        }
+      }
 
       const id = `wip_${randomUUID().slice(0, 10)}`;
       const updatedAt = nowIso();
@@ -558,7 +611,7 @@ export class SqliteStorage implements StoragePort {
         updatedAt,
         expiresAt,
       };
-      return { claim, conflicts };
+      return reserve ? { claim, conflicts, nearby, created: true } : { claim, conflicts };
     });
   }
 
@@ -585,7 +638,7 @@ export class SqliteStorage implements StoragePort {
         });
       }
 
-      const conflicts = this.findConflicts(input.projectId, input.sessionId, { files, symbols });
+      const conflicts = this.findConflicts(input.sessionId, { files, symbols }, this.listActiveWips(input.projectId));
       const updatedAt = nowIso();
       const expiresAt = addSecondsIso(Number(row.ttl_seconds));
       const version = current.version + 1;
@@ -629,11 +682,11 @@ export class SqliteStorage implements StoragePort {
 
   /** Conflicts occur across different sessions, even for one member running two agents. */
   private findConflicts(
-    projectId: string,
     sessionId: string,
     claim: Pick<WipClaim, 'files' | 'symbols'>,
+    active: WipClaim[],
   ): ConflictInfo[] {
-    return this.listActiveWips(projectId)
+    return active
       .filter((other) => other.sessionId !== sessionId)
       .flatMap((other) =>
         overlapsBetween(claim, other)
@@ -1053,7 +1106,8 @@ export class SqliteStorage implements StoragePort {
 
   createHandoff(input: CreateHandoffInput): AgentHandoff {
     return this.withTransaction(() => {
-      const existingId = this.lookupIdempotency(input.projectId, 'handoff', input.idempotencyKey);
+      const kind = input.fromProjectId ? `handoff:${input.fromProjectId}` : 'handoff';
+      const existingId = this.lookupIdempotency(input.projectId, kind, input.idempotencyKey);
       if (existingId) {
         const existing = this.getHandoff(input.projectId, existingId);
         if (existing) return existing;
@@ -1073,15 +1127,15 @@ export class SqliteStorage implements StoragePort {
         action: 'handoff.created',
         targetKind: 'handoff',
         targetId: id,
-        payload: { toRole: input.toRole, toAgentId: input.toAgentId, title: input.title },
+        payload: { toRole: input.toRole, toAgentId: input.toAgentId, title: input.title, fromProjectId: input.fromProjectId },
         summary: `Handoff "${input.title}" from ${input.fromAgent} -> ${input.toAgentId ?? input.toRole}`,
       });
 
       this.db
         .prepare(
           `INSERT INTO handoffs
-           (id, project_id, sprint_id, story_ref, from_agent, from_member_id, to_role, to_agent_id, title, summary, snippet, related_files_json, dod_checklist_json, status, version, seq, idempotency_key, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 1, ?, ?, ?, ?)`,
+           (id, project_id, sprint_id, story_ref, from_agent, from_member_id, to_role, to_agent_id, title, summary, snippet, related_files_json, dod_checklist_json, status, version, seq, idempotency_key, created_at, updated_at, from_project_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 1, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -1101,9 +1155,10 @@ export class SqliteStorage implements StoragePort {
           input.idempotencyKey ?? null,
           now,
           now,
+          input.fromProjectId ?? null,
         );
 
-      this.saveIdempotency(input.projectId, 'handoff', input.idempotencyKey, id);
+      this.saveIdempotency(input.projectId, kind, input.idempotencyKey, id);
 
       const hofNode = this.upsertGraphNodeInternal({
         projectId: input.projectId,
@@ -1121,6 +1176,7 @@ export class SqliteStorage implements StoragePort {
       return {
         id,
         projectId: input.projectId,
+        fromProjectId: input.fromProjectId,
         sprintId,
         storyRef: input.storyRef,
         fromAgent: input.fromAgent,
@@ -1932,6 +1988,7 @@ export class SqliteStorage implements StoragePort {
     return {
       id: String(r.id),
       projectId: String(r.project_id),
+      fromProjectId: r.from_project_id ? String(r.from_project_id) : undefined,
       sprintId: String(r.sprint_id),
       storyRef: r.story_ref ? String(r.story_ref) : undefined,
       fromAgent: String(r.from_agent),

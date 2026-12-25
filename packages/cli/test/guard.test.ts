@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { SqliteStorage } from '@synapse-mcp/storage-sqlite';
 import { createHubServer } from '@synapse-mcp/server';
-import { HookInput, HookTool, askForFile, collectFreed, runHook, runInit, runJoin, setupTools } from '@synapse-mcp/cli';
+import { HookInput, HookTool, askForFile, collectFreed, runDoctor, runHook, runInit, runJoin, setupTools } from '@synapse-mcp/cli';
 
 const ADMIN = 'admin-token-0123456789abcdef';
 const AGENT = 'agent-token-0123456789abcdef';
@@ -67,6 +67,71 @@ describe('cli guard: hooks that warn, claim and release', () => {
     expect(await ahmet('PreToolUse', 'src/a.ts')).toBeUndefined();
   });
 
+  it('lets only one simultaneous strict edit reach disk and allows the other after release', async () => {
+    const mert = await teammate('mert');
+    const ahmet = await teammate('ahmet');
+    const tryEdit = async (person: typeof mert) => {
+      const decision = await person('PreToolUse', 'shared.ts', true);
+      if (!decision) fs.writeFileSync(path.join(person.cwd, 'shared.ts'), 'edited');
+      return { person, decision };
+    };
+    const results = await Promise.all([tryEdit(mert), tryEdit(ahmet)]);
+    const blocked = results.filter((result) => result.decision);
+    expect(blocked).toHaveLength(1);
+    const loser = blocked[0]!;
+    const winner = results.find((result) => !result.decision)!;
+    expect(loser.decision).toMatchObject({ hookSpecificOutput: {
+      permissionDecision: 'deny', permissionDecisionReason: expect.stringContaining('lease expires at'),
+    } });
+    expect(fs.existsSync(path.join(loser.person.cwd, 'shared.ts'))).toBe(false);
+    expect(storage.getPulse('g').activeWips).toHaveLength(1);
+    expect(await winner.person('PreToolUse', 'shared.ts', true)).toBeUndefined();
+    expect(storage.getPulse('g').activeWips).toHaveLength(1);
+    expect(await loser.person('PreToolUse', 'shared.ts', true)).toBeDefined();
+    await winner.person('SessionEnd', undefined, true);
+    expect((await tryEdit(loser.person)).decision).toBeUndefined();
+  });
+
+  it('rejects a conflicting multi-file edit atomically, including across sessions of the same member', async () => {
+    const mert = await teammate('mert');
+    await mert('PreToolUse', 'held.ts', true);
+    const patch = '*** Begin Patch\n*** Add File: free.ts\n+x\n*** Add File: held.ts\n+y\n*** End Patch';
+    const reply = await mert.run({ hook_event_name: 'PreToolUse', session_id: 'second', cwd: mert.cwd,
+      tool_name: 'apply_patch', tool_input: { command: patch } }, { tool: 'codex', strict: true });
+    expect(reply.stdout).toMatchObject({ hookSpecificOutput: { permissionDecision: 'deny' } });
+    expect(storage.getPulse('g').activeWips.flatMap((claim) => claim.files)).toEqual(['held.ts']);
+  });
+
+  it('reserves different functions independently and keeps both claims through post-edit hooks', async () => {
+    const mert = await teammate('mert');
+    const ahmet = await teammate('ahmet');
+    const source = 'export function one() { return 1; }\nexport function two() { return 2; }\n';
+    for (const person of [mert, ahmet]) fs.writeFileSync(path.join(person.cwd, 'shared.ts'), source);
+    const edit = (person: typeof mert, event: string, session_id: string, old_string: string) => person.run({
+      hook_event_name: event, session_id, cwd: person.cwd, tool_name: 'Edit',
+      tool_input: { file_path: 'shared.ts', old_string, new_string: 'return 3' },
+    }, { strict: true });
+    expect(await edit(mert, 'PreToolUse', 'one', 'return 1')).toEqual({});
+    expect((await edit(ahmet, 'PreToolUse', 'two', 'return 2')).stdout).toMatchObject({
+      hookSpecificOutput: { additionalContext: expect.stringContaining('other functions') },
+    });
+    await edit(mert, 'PostToolUse', 'one', 'return 1');
+    expect(storage.getPulse('g').activeWips.map((claim) => claim.symbols?.['shared.ts']).sort()).toEqual([['one'], ['two']]);
+  });
+
+  it('denies strict edits while the Hub cannot confirm a reservation and resumes when it can', async () => {
+    const mert = await teammate('mert');
+    const config = path.join(mert.cwd, '.synapse.json');
+    const original = fs.readFileSync(config, 'utf8');
+    fs.writeFileSync(config, JSON.stringify({ ...JSON.parse(original), hubUrl: 'http://127.0.0.1:1' }));
+    expect(await mert('PreToolUse', 'shared.ts', true)).toMatchObject({ hookSpecificOutput: {
+      permissionDecision: 'deny', permissionDecisionReason: expect.stringContaining('could not confirm'),
+    } });
+    expect(storage.getPulse('g').activeWips).toHaveLength(0);
+    fs.writeFileSync(config, original);
+    expect(await mert('PreToolUse', 'shared.ts', true)).toBeUndefined();
+  });
+
   it('keeps every claim of the session alive while edits continue', async () => {
     const mert = await teammate('mert');
     const expiry = (file: string) =>
@@ -103,17 +168,41 @@ describe('cli guard: hooks that warn, claim and release', () => {
     const codex = { hook_event_name: 'PreToolUse', session_id: 'x1', cwd: ahmet.cwd, tool_name: 'apply_patch', tool_input: { command: PATCH } };
     expect((await run('codex', codex)).stdout).toMatchObject({ hookSpecificOutput: { permissionDecision: 'deny' } });
     expect((await run('codex', codex)).stdout).toBeUndefined();
+    expect((await run('codex', codex, true)).stdout).toMatchObject({ hookSpecificOutput: { permissionDecision: 'deny' } });
 
     const gemini = { hook_event_name: 'BeforeTool', session_id: 'g1', cwd: ahmet.cwd, tool_name: 'write_file', tool_input: { file_path: 'a.ts', content: 'x' } };
     expect((await run('gemini', gemini)).stdout).toMatchObject({ decision: 'deny' });
+    expect((await run('gemini', gemini, true)).stdout).toMatchObject({ decision: 'deny' });
 
     const copilot = { hook_event_name: 'PreToolUse', session_id: 'p1', cwd: ahmet.cwd, tool_name: 'Edit', tool_input: { path: file, old_str: 'x', new_str: 'y' } };
     expect((await run(undefined, copilot)).stdout).toMatchObject({ hookSpecificOutput: { permissionDecision: 'ask' } });
+    expect((await run('copilot', copilot, true)).stdout).toMatchObject({ hookSpecificOutput: { permissionDecision: 'deny' } });
     expect(await run(undefined, { ...copilot, tool_name: 'Read' })).toEqual({});
 
     process.env.DEVIN_PROJECT_DIR = ahmet.cwd;
     expect(await run(undefined, { ...copilot, session_id: 'd1', tool_name: 'edit' })).toMatchObject({ exitCode: 2 });
     delete process.env.DEVIN_PROJECT_DIR;
+  });
+
+  it('checks each client configuration, authenticates to the Hub and initializes the local MCP bridge', async () => {
+    const mert = await teammate('mert');
+    const tools = ['claude', 'cursor', 'copilot', 'codex', 'gemini'] as const;
+    // The fixture joins without generating its project instruction files.
+    fs.writeFileSync(path.join(mert.cwd, 'AGENTS.md'), 'Fixture instructions');
+    setupTools(mert.cwd, { tools, strict: true, servers: true });
+    const report = await mert.at(() => runDoctor(mert.cwd, tools));
+    expect(report.checks.filter((check) => !check.pass)).toEqual([]);
+    expect(report.checks.map((check) => check.name)).toEqual(expect.arrayContaining([
+      'hub-auth', 'hub-reservation', 'mcp-bridge', ...tools.flatMap((tool) => [`${tool}-hooks`, `${tool}-mcp`]),
+    ]));
+
+    fs.rmSync(path.join(mert.cwd, '.cursor', 'hooks.json'));
+    const broken = await mert.at(() => runDoctor(mert.cwd, ['cursor']));
+    expect(broken.ok).toBe(false);
+    expect(broken.checks).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'cursor-hooks', pass: false }),
+      expect.objectContaining({ name: 'cursor-mcp', pass: true }),
+    ]));
   });
 
   it('claims what Cursor and Codex changed and releases it at the end', async () => {

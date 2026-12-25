@@ -21,6 +21,7 @@ import { installPrComment } from './pr-comment.js';
 import { TOOLS, SetupResult, parseTools, setupTools } from './tools.js';
 import { askForFile, collectFreed } from './wait.js';
 import { syncOnce } from './watch.js';
+import { addWorkspaceRepo, backupWorkspace, connectWorkspaceRepo, initWorkspace, inviteToWorkspace, joinWorkspace, listWorkspaceRepos, startWorkspace } from './workspace.js';
 
 function reportSetup(tools: readonly HookTool[], result: SetupResult): void {
   console.log(`Connected ${tools.join(', ')}. Written: ${result.written.join(', ') || 'nothing'}`);
@@ -84,6 +85,75 @@ hubCmd
       dbPath: opts.db,
     });
     console.log(`Synapse Hub running at http://${host}:${port}`);
+  });
+
+const workspace = program.command('workspace').description('Share membership and one Hub across multiple repositories');
+workspace.command('init <name>')
+  .description('Create a workspace manifest and local admin credentials on the host')
+  .requiredOption('--repos <ids>', 'Comma-separated repository IDs')
+  .option('--hub-url <url>', 'Workspace URL for teammates', 'http://127.0.0.1:4747')
+  .option('--privacy <mode>', 'metadata-only or full-context', 'metadata-only')
+  .option('--profile <profile>', 'strict-agile, balanced or flow', 'balanced')
+  .action((name, opts) => {
+    const result = initWorkspace({
+      cwd: process.cwd(), name, hubUrl: opts.hubUrl, repos: String(opts.repos).split(',').map((repo) => repo.trim()),
+      privacyMode: opts.privacy, workflowProfile: opts.profile,
+    });
+    console.log(`Created ${result.configPath}\nWorkspace keys stored at ${result.credentialsFile}`);
+  });
+workspace.command('add <repo>')
+  .description('Add a repository to the host manifest')
+  .action((repo) => {
+    addWorkspaceRepo(process.cwd(), repo);
+    console.log(`Added ${repo}. Restart the workspace Hub to serve it.`);
+  });
+workspace.command('start')
+  .description('Serve the workspace dashboard and repository endpoints')
+  .option('--host <host>', 'Bind address', '127.0.0.1')
+  .option('--port <port>', 'Bind port', Number)
+  .option('--db <path>', 'SQLite database path')
+  .action(async (opts) => {
+    const { url } = await startWorkspace({ cwd: process.cwd(), host: opts.host, port: opts.port, dbPath: opts.db });
+    console.log(`Synapse workspace running at ${url}`);
+  });
+workspace.command('backup [file]')
+  .description('Copy the workspace database into a consistent backup')
+  .option('--db <path>', 'Database path if the Hub was started with a custom path')
+  .action((file, opts) => {
+    console.log(`Backup written to ${backupWorkspace(process.cwd(), file, opts.db)}`);
+  });
+workspace.command('invite <name>')
+  .description('Create a one-time invite for all repositories in the workspace')
+  .option('--url <url>', 'Hub URL the teammate can reach')
+  .action(async (name, opts) => {
+    const invite = await inviteToWorkspace(process.cwd(), name, opts.url);
+    console.log(`Invite expires at ${invite.expiresAt}. Send privately.\n${invite.command}`);
+  });
+workspace.command('join <url> <code>')
+  .description('Redeem an invite and store one key for the workspace')
+  .action(async (url, code) => {
+    const result = await joinWorkspace(url, code);
+    console.log(`Joined ${result.name}. Workspace key stored at ${result.credentialsFile}`);
+  });
+workspace.command('list <url>')
+  .description('List workspace repository IDs and current activity')
+  .action(async (url) => {
+    const result = await listWorkspaceRepos(url);
+    for (const repo of result.repos) {
+      console.log(`${repo.id}\t${repo.activeClaims} active claims\t${repo.conflicts} overlaps\t${repo.pendingApprovals} pending approvals`);
+    }
+  });
+workspace.command('connect <url> <repo>')
+  .description('Connect the current checkout and coding tools to a workspace repository')
+  .option('--tools <list>', `Comma-separated: ${TOOLS.join(',')}, or all (default: the ones found here)`)
+  .option('--strict', 'Require a Hub reservation before covered edits')
+  .option('--no-setup', 'Skip hook and MCP configuration')
+  .action(async (url, repo, opts) => {
+    const tools = opts.setup ? parseTools(opts.tools) : [];
+    const cwd = process.cwd();
+    const result = await connectWorkspaceRepo({ cwd, url, repo });
+    console.log(`Connected ${result.projectId} at ${result.configPath}`);
+    if (tools.length) reportSetup(tools, setupTools(cwd, { tools, strict: opts.strict, servers: true }));
   });
 
 program
@@ -313,8 +383,9 @@ program
 program
   .command('doctor')
   .description('Run configuration, harness rule, and hub connectivity diagnostics')
-  .action(async () => {
-    const report = await runDoctor(process.cwd());
+  .option('--tools <list>', `Comma-separated: ${TOOLS.join(',')}, or all (default: the ones found here)`)
+  .action(async (opts) => {
+    const report = await runDoctor(findRepoRoot(process.cwd()) ?? process.cwd(), parseTools(opts.tools));
     for (const c of report.checks) {
       console.log(`${c.pass ? '[OK]' : '[FAIL]'} ${c.name}: ${c.detail}`);
     }

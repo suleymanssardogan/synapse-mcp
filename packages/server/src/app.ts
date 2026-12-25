@@ -4,7 +4,7 @@ import { createReadStream } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { z } from 'zod';
 import { registerDashboard } from './dashboard.js';
-import { buildOverview } from './overview.js';
+import { buildOverview, findFileConflicts } from './overview.js';
 import { buildSummary, dueSummary } from './summary.js';
 import { Notify, describeFreed } from './notify.js';
 import {
@@ -23,6 +23,9 @@ import {
   TeamMember,
   WorkflowProfile,
   WorkflowProfileSchema,
+  RepoIdSchema,
+  WorkspaceIdSchema,
+  WorkspaceReposSchema,
   describeOverlap,
   normalizeRepoPath,
 } from '@synapse-mcp/core';
@@ -149,6 +152,7 @@ const CreateHandoffBody = z.object({
   fromMemberId: z.string().min(1),
   sessionId: z.string().optional(),
   toRole: z.string().min(1),
+  toRepo: RepoIdSchema.optional(),
   toAgentId: z.string().optional(),
   title: z.string().min(1).max(200),
   summary: z.string().min(1).max(2000),
@@ -306,20 +310,146 @@ function bindIdentity<T>(req: AuthedRequest, body: T): T {
   return out as T;
 }
 
-export function createHubServer(options: HubServerOptions): FastifyInstance {
+function createServer(options: Pick<HubServerOptions, 'adminToken' | 'agentToken' | 'logger'>): FastifyInstance {
   assertStrongToken('agentToken', options.agentToken);
   assertStrongToken('adminToken', options.adminToken);
   if (safeEqual(options.agentToken, options.adminToken)) {
     throw new Error('agentToken and adminToken must be distinct');
   }
 
-  const { storage, agentToken, adminToken, projectId } = options;
+  const app = Fastify({ logger: options.logger ?? false });
+  app.setErrorHandler((err, _req, reply) => {
+    if (err instanceof SynapseError) {
+      return reply.status(err.statusCode).send({ error: err.code, message: err.message, details: err.details });
+    }
+    if (err instanceof z.ZodError) {
+      return reply.status(400).send({ error: 'VALIDATION_ERROR', message: 'Invalid request payload', details: z.flattenError(err) });
+    }
+    return reply.status(500).send({ error: 'INTERNAL_ERROR', message: err instanceof Error ? err.message : 'Unknown error' });
+  });
+  return app;
+}
+
+function authorize(options: Pick<HubServerOptions, 'storage' | 'adminToken' | 'agentToken'>, membershipScope: string) {
+  return async (req: AuthedRequest, reply: FastifyReply) => {
+    const header = req.headers.authorization;
+    if (header?.startsWith('Bearer ')) {
+      const candidate = header.slice('Bearer '.length);
+      if (safeEqual(candidate, options.adminToken)) {
+        req.actorRole = 'admin';
+        return;
+      }
+      if (safeEqual(candidate, options.agentToken)) {
+        req.actorRole = 'agent';
+        return;
+      }
+      const member = options.storage.findMemberByToken(membershipScope, candidate);
+      if (member) {
+        req.actorRole = 'agent';
+        req.member = member;
+        return;
+      }
+    }
+    return reply.status(401).send({ error: 'UNAUTHORIZED', message: 'Invalid or missing Bearer token' });
+  };
+}
+
+async function requireAdmin(req: AuthedRequest, reply: FastifyReply) {
+  if (req.actorRole !== 'admin') return forbidden(reply, 'Human admin token is required for this operation');
+}
+
+function registerPackage(app: FastifyInstance, teamPackage: HubServerOptions['teamPackage']): void {
+  let packed: Promise<string> | undefined;
+  app.get('/synapse.tgz', async (req, reply) => {
+    if (!teamPackage) return reply.status(404).send({ error: 'NOT_FOUND', message: 'This hub offers no package' });
+    packed ??= teamPackage();
+    try {
+      const file = await packed;
+      return await reply.header('cache-control', 'no-store').type('application/gzip').send(createReadStream(file));
+    } catch (err) {
+      packed = undefined;
+      req.log.error(err, 'Building the team package failed');
+      return reply.status(503).send({ error: 'UNAVAILABLE', message: 'The package could not be built. See the hub log.' });
+    }
+  });
+}
+
+export function createHubServer(options: HubServerOptions): FastifyInstance {
+  if (options.storage.getWorkspaceId()) throw new Error('Use the workspace Hub to open this database');
+  const app = createServer(options);
+  registerDashboard(app);
+  registerPackage(app, options.teamPackage);
+  registerProject(app, options);
+  return app;
+}
+
+export interface WorkspaceServerOptions extends Omit<HubServerOptions, 'projectId'> {
+  workspaceId: string;
+  name: string;
+  repos: string[];
+}
+
+interface WorkspaceRoutes {
+  id: string;
+  membershipScope: string;
+  eventsByRepo: ReadonlyMap<string, EventEmitter>;
+}
+
+export function createWorkspaceServer(options: WorkspaceServerOptions): FastifyInstance {
+  const app = createServer(options);
+  const id = WorkspaceIdSchema.parse(options.workspaceId);
+  const repos = WorkspaceReposSchema.parse(options.repos);
+  const { storage } = options;
+  storage.bindWorkspace(id);
+  const workspace: WorkspaceRoutes = {
+    id, membershipScope: `workspace:${id}`, eventsByRepo: new Map(repos.map((repo) => [repo, new EventEmitter()])),
+  };
+  const authenticate = authorize(options, workspace.membershipScope);
+
+  registerDashboard(app);
+  registerPackage(app, options.teamPackage);
+  app.get('/health', async () => ({ status: 'ok', workspaceId: id, wipReservation: true }));
+  app.get('/api/v1/workspace', { preHandler: authenticate }, async () => ({
+    workspaceId: id,
+    name: options.name,
+    repos: repos.map((repo) => {
+      const activeWips = storage.listActiveWips(repo);
+      return {
+        id: repo,
+        activeClaims: activeWips.length,
+        conflicts: findFileConflicts(activeWips).length,
+        pendingApprovals: storage.listPendingApprovals(repo).length,
+      };
+    }),
+  }));
+  app.post('/api/v1/workspace/invites', { preHandler: [authenticate, requireAdmin] }, async (req) => {
+    const body = InviteBody.parse(req.body);
+    return { ...storage.createInvite(workspace.membershipScope, body.name, body.ttlSeconds), name: body.name };
+  });
+  app.post('/api/v1/workspace/join', async (req) => {
+    const { code } = JoinBody.parse(req.body);
+    const { member, token } = storage.redeemInvite(workspace.membershipScope, code);
+    return { workspaceId: id, name: options.name, member, token };
+  });
+
+  for (const projectId of repos) {
+    const notify = options.notify;
+    app.register(async (repo) => registerProject(repo, {
+      ...options, projectId, notify: notify && ((message) => notify(`[${projectId}] ${message}`)),
+    }, workspace), { prefix: `/repos/${projectId}` });
+  }
+  return app;
+}
+
+function registerProject(app: FastifyInstance, options: HubServerOptions, workspace?: WorkspaceRoutes): void {
+  const { storage, projectId } = options;
+  const membershipScope = workspace?.membershipScope ?? projectId;
   const privacy = new PrivacyGuard(options.privacyMode ?? 'metadata-only');
   const workflowProfile: WorkflowProfile = WorkflowProfileSchema.parse(
     options.workflowProfile ?? 'balanced',
   );
   const decisionEngine: DecisionEnginePort = options.decisionEngine ?? new CascadeDecisionEngine();
-  const events = new EventEmitter();
+  const events = workspace?.eventsByRepo.get(projectId) ?? new EventEmitter();
   events.setMaxListeners(100);
 
   // Tell people once per overlap, not on every re-claim.
@@ -361,30 +491,7 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
   }, options.sweepMs ?? 15_000);
   sweep.unref();
 
-  const app = Fastify({ logger: options.logger ?? false });
-
   app.addHook('onClose', async () => clearInterval(sweep));
-
-  app.setErrorHandler((err, _req, reply) => {
-    if (err instanceof SynapseError) {
-      return reply.status(err.statusCode).send({
-        error: err.code,
-        message: err.message,
-        details: err.details,
-      });
-    }
-    if (err instanceof z.ZodError) {
-      return reply.status(400).send({
-        error: 'VALIDATION_ERROR',
-        message: 'Invalid request payload',
-        details: z.flattenError(err),
-      });
-    }
-    return reply.status(500).send({
-      error: 'INTERNAL_ERROR',
-      message: err instanceof Error ? err.message : 'Unknown error',
-    });
-  });
 
   const buildAgentCard = (req: FastifyRequest) => {
     const host = req.headers.host ?? '127.0.0.1:4747';
@@ -394,7 +501,7 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
       name: `Synapse Hub (${projectId})`,
       description:
         'Deterministic Shared Context MCP + A2A Harness Hub for multi-agent software engineering teams.',
-      url: `${base}/a2a`,
+      url: `${base}${app.prefix}/a2a`,
       version: '0.1.0',
       protocolVersion: '0.3.0',
       preferredTransport: 'JSONRPC',
@@ -442,6 +549,8 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
   app.get('/health', async () => ({
     status: 'ok',
     projectId,
+    workspaceId: workspace?.id,
+    wipReservation: true,
     privacyMode: privacy.getMode(),
     workflowProfile,
     timestamp: new Date().toISOString(),
@@ -451,62 +560,15 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
   app.get('/.well-known/agent-card.json', async (req) => buildAgentCard(req));
   app.get('/.well-known/agent.json', async (req) => buildAgentCard(req));
 
-  const authenticate = async (req: AuthedRequest, reply: FastifyReply) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      return reply.status(401).send({ error: 'UNAUTHORIZED', message: 'Invalid or missing Bearer token' });
-    }
-    const candidate = authHeader.slice('Bearer '.length);
-    if (safeEqual(candidate, adminToken)) {
-      req.actorRole = 'admin';
-      return;
-    }
-    if (safeEqual(candidate, agentToken)) {
-      req.actorRole = 'agent';
-      return;
-    }
-    const member = storage.findMemberByToken(projectId, candidate);
-    if (member) {
-      req.actorRole = 'agent';
-      req.member = member;
-      return;
-    }
-    return reply.status(401).send({ error: 'UNAUTHORIZED', message: 'Invalid or missing Bearer token' });
-  };
-
-  const requireAdmin = async (req: AuthedRequest, reply: FastifyReply) => {
-    if (req.actorRole !== 'admin') {
-      return reply.status(403).send({
-        error: 'FORBIDDEN',
-        message: 'Human admin token is required for this operation',
-      });
-    }
-  };
+  const authenticate = authorize(options, membershipScope);
 
   // Public: the one-time invite code is the credential.
-  app.post('/api/v1/join', async (req) => {
+  if (!workspace) app.post('/api/v1/join', async (req) => {
     const { code } = JoinBody.parse(req.body);
     const { member, token } = storage.redeemInvite(projectId, code);
     events.emit('event', { type: 'member.joined', data: member });
     return { projectId, member, token, workflowProfile, privacyMode: privacy.getMode() };
   });
-
-  // Public like the dashboard files: the package is the open source code and holds no keys.
-  let packed: Promise<string> | undefined;
-  app.get('/synapse.tgz', async (req, reply) => {
-    if (!options.teamPackage) return reply.status(404).send({ error: 'NOT_FOUND', message: 'This hub offers no package' });
-    packed ??= options.teamPackage();
-    try {
-      const file = await packed;
-      return await reply.header('cache-control', 'no-store').type('application/gzip').send(createReadStream(file));
-    } catch (err) {
-      packed = undefined;
-      req.log.error(err, 'Building the team package failed');
-      return reply.status(503).send({ error: 'UNAVAILABLE', message: 'The package could not be built. See the hub log.' });
-    }
-  });
-
-  registerDashboard(app);
 
   // Standard A2A JSON-RPC 2.0 endpoint
   app.post('/a2a', { preHandler: authenticate }, async (req: AuthedRequest, reply) => {
@@ -606,23 +668,25 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
     // ---- Team ----
     api.get('/me', async (req: AuthedRequest) => ({
       projectId,
+      workspaceId: workspace?.id,
       role: req.actorRole,
       name: req.member?.name ?? (req.actorRole === 'admin' ? 'admin' : 'shared agent'),
     }));
 
-    api.get('/overview', async () => buildOverview(storage, projectId, workflowProfile));
+    api.get('/overview', async () => buildOverview(storage, projectId, workflowProfile, membershipScope));
 
     api.post('/invites', { preHandler: requireAdmin }, async (req) => {
       const body = InviteBody.parse(req.body);
-      return { ...storage.createInvite(projectId, body.name, body.ttlSeconds), name: body.name };
+      return { ...storage.createInvite(membershipScope, body.name, body.ttlSeconds), name: body.name };
     });
 
     api.delete('/members/:id', { preHandler: requireAdmin }, async (req, reply) => {
       const { id } = req.params as { id: string };
-      if (!storage.revokeMember(projectId, id)) {
+      if (!storage.revokeMember(membershipScope, id)) {
         return reply.status(404).send({ error: 'NOT_FOUND', message: 'Member not found' });
       }
-      events.emit('event', { type: 'member.revoked', data: { id } });
+      const streams = workspace?.eventsByRepo.values() ?? [events];
+      for (const stream of streams) stream.emit('event', { type: 'member.revoked', data: { id } });
       return { ok: true };
     });
 
@@ -705,6 +769,16 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
     });
 
     // ---- WIP Claims ----
+    api.post('/wip/reserve', async (req: AuthedRequest, reply) => {
+      const body = bindIdentity(req, ClaimWipBody.parse(req.body));
+      if (!ownsSession(req, body.sessionId)) return forbidden(reply, 'Session belongs to another member');
+      const result = storage.reserveWip({ ...body, projectId, intent: privacy.sanitizeText(body.intent), workflowProfile });
+      if (result.claim && result.created) {
+        events.emit('event', { type: 'wip.claimed', data: result.claim });
+      }
+      return result;
+    });
+
     api.post('/wip', async (req: AuthedRequest, reply) => {
       const body = bindIdentity(req, ClaimWipBody.parse(req.body));
       if (!ownsSession(req, body.sessionId)) return forbidden(reply, 'Session belongs to another member');
@@ -824,15 +898,20 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
     });
 
     // ---- Handoffs ----
-    api.post('/handoffs', async (req) => {
-      const body = bindIdentity(req as AuthedRequest, CreateHandoffBody.parse(req.body));
+    api.post('/handoffs', async (req: AuthedRequest, reply) => {
+      const { toRepo, ...body } = bindIdentity(req, CreateHandoffBody.parse(req.body));
+      const target = toRepo ?? projectId;
+      const targetEvents = target === projectId ? events : workspace?.eventsByRepo.get(target);
+      if (!targetEvents) return reply.status(404).send({ error: 'NOT_FOUND', message: 'Repository is not in this workspace' });
+      if (body.sessionId && !ownsSession(req, body.sessionId)) return forbidden(reply, 'Session belongs to another member');
       const record = storage.createHandoff({
         ...body,
-        projectId,
+        projectId: target,
+        fromProjectId: target === projectId ? undefined : projectId,
         summary: privacy.sanitizeText(body.summary),
         snippet: privacy.sanitizeSnippet(body.snippet),
       });
-      events.emit('event', { type: 'handoff.assigned', data: record });
+      targetEvents.emit('event', { type: 'handoff.assigned', data: record });
       return record;
     });
 
@@ -968,7 +1047,7 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
     });
 
     // ---- SSE Live Event Stream ----
-    api.get('/events', async (req, reply) => {
+    api.get('/events', async (req: AuthedRequest, reply) => {
       reply.hijack();
       reply.raw.writeHead(200, {
         'Content-Type': 'text/event-stream',
@@ -978,15 +1057,19 @@ export function createHubServer(options: HubServerOptions): FastifyInstance {
       reply.raw.write(`event: connected\ndata: ${JSON.stringify({ projectId })}\n\n`);
 
       const onEvent = (evt: { type: string; data: unknown }) => {
+        if (evt.type === 'member.revoked' && req.member?.id === (evt.data as { id: string }).id) {
+          events.off('event', onEvent);
+          reply.raw.end();
+          return;
+        }
         reply.raw.write(`event: ${evt.type}\ndata: ${JSON.stringify(evt.data)}\n\n`);
       };
       events.on('event', onEvent);
 
-      req.raw.on('close', () => {
+      reply.raw.on('close', () => {
         events.off('event', onEvent);
       });
     });
   }, { prefix: '/api/v1' });
 
-  return app;
 }

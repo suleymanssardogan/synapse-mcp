@@ -11,7 +11,7 @@
 <form id="gate" class="gate" hidden>
   <div class="mark" aria-hidden="true"></div>
   <h1>Welcome to Synapse</h1>
-  <p class="soft">Paste your key from <code>~/.synapse/credentials</code>. The admin key can also approve changes and invite people.</p>
+  <p class="soft">Paste your Synapse key. Workspace keys are in <code>~/.synapse/workspaces</code> and standalone project keys are in <code>~/.synapse/credentials</code>.</p>
   <label for="token" class="sr">Key</label>
   <input id="token" type="password" autocomplete="off" placeholder="Your key" required>
   <button class="primary">Continue</button>
@@ -21,6 +21,7 @@
 <div id="app" hidden>
   <header>
     <div class="brand"><span class="mark" aria-hidden="true"></span><span id="project"></span></div>
+    <label id="repo-picker" hidden><span class="sr">Repository</span><select id="repo-select" class="chip"></select></label>
     <nav id="tabs" role="tablist">
       <span id="pill" aria-hidden="true"></span>
       <button role="tab" data-view="now">Now</button>
@@ -35,8 +36,12 @@
     </div>
   </header>
 
-  <main>
+  <main id="main">
     <section id="view-now" data-panel="now">
+      <div id="repo-summary" hidden>
+        <h2>Repositories</h2>
+        <div id="repo-cards"></div>
+      </div>
       <div class="hero">
         <h1 id="headline"></h1>
         <p id="subline" class="soft"></p>

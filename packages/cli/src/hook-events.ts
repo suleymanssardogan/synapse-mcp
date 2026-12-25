@@ -51,11 +51,12 @@ const text = (from: Json, ...keys: string[]) => keys.map((k) => from[k]).find((v
 /** The files and replaced lines of an apply_patch call. */
 export function parsePatch(patch: string): FileEdit[] {
   const edits: FileEdit[] = [];
-  let changes: Change[] | undefined;
+  let current: FileEdit | undefined;
   let from: string[] = [];
   let to: string[] = [];
   const flush = () => {
-    if (changes && from.length > 0) changes.push({ from: from.join('\n'), to: to.join('\n') });
+    if (current?.changes && from.length > 0) current.changes.push({ from: from.join('\n'), to: to.join('\n') });
+    else if (current && to.length > 0) current.changes = undefined;
     from = [];
     to = [];
   };
@@ -63,14 +64,15 @@ export function parsePatch(patch: string): FileEdit[] {
     const header = /^\*\*\* (Update File|Add File|Delete File|Move to): (.+)$/.exec(line);
     if (header) {
       flush();
-      changes = header[1] === 'Update File' ? [] : undefined;
-      edits.push({ path: header[2]!.trim(), changes });
+      if (header[1] === 'Move to' && current) current.changes = undefined;
+      current = { path: header[2]!.trim(), changes: header[1] === 'Update File' ? [] : undefined };
+      edits.push(current);
     } else if (line.startsWith('*** End Patch')) {
       flush();
-      changes = undefined;
+      current = undefined;
     } else if (line.startsWith('@@') || line.startsWith('***')) {
       flush();
-    } else if (changes) {
+    } else if (current?.changes) {
       if (!line.startsWith('+')) from.push(line.slice(1));
       if (!line.startsWith('-')) to.push(line.slice(1));
     }

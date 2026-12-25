@@ -9,3 +9,4 @@ export * from './symbols.js';
 export * from './tools.js';
 export * from './wait.js';
 export * from './watch.js';
+export * from './workspace.js';

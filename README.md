@@ -83,20 +83,27 @@ does the same for their own machine with `node $CLI setup`. Someone who cloned a
 `.github/copilot-instructions.md`. Text outside the markers is never changed, and running them again updates
 only that section.
 
-**Guard:** warns before an edit when a teammate holds the file, claims the file after an edit, and releases the
-claims when the session ends. If the hub is unreachable the guard stays out of the way. `setup` installs it, or
-`node $CLI guard install` for the guard alone.
+**Guard:** `setup` installs advisory hooks that warn before an edit, claim files after an edit, and release
+the claims when the session ends. Use `synapse setup --strict` to have hooked edit tools reserve files or functions
+at the Hub before writing. The Hub grants a conflicting reservation to one session, and a rejected multi-file edit
+acquires no files. Strict hooks block when the Hub cannot confirm the reservation. Advisory hooks allow work to
+continue while the Hub is unreachable.
 
 | Tool | What happens on a held file |
 | --- | --- |
 | Claude Code, GitHub Copilot (CLI and VS Code) | The tool asks you |
 | Cursor, Codex, Gemini CLI, Devin / Windsurf | The first try is refused and the agent is told to ask you. The same edit passes after that |
-| Any tool with `--strict` | The edit is refused |
+| A covered edit tool with `--strict` | The edit is refused until the reservation is granted |
 | Any other editor, or typing by hand | `watch` shows a desktop notification after the change |
 
 The hook files contain paths of your machine, so they are hidden from git through `.git/info/exclude`. Codex runs
 project hooks only after you trust them once with `/hooks`. In VS Code, the older "Local" agent reads these hooks
 only with the setting `chat.useClaudeHooks`.
+
+Run `synapse doctor --tools claude,cursor,copilot,codex,gemini` to check each project's hook and MCP settings,
+start the local MCP bridge for a stdio handshake, and verify Hub authentication. Confirm hook execution in the
+client, including trust settings. With strict hooks, let the hook acquire the reservation for a covered edit.
+MCP claims and `watch` use separate session IDs. Use them for work outside the strict hook path.
 
 **Watcher (any editor or agent):** `node $CLI watch` claims every file your checkout changed
 that the main branch does not have yet, and releases them once merged. It shows desktop notifications for
@@ -143,6 +150,46 @@ approval requests (admin key only), handoffs, team memory and the audit log.
 - The hub speaks plain HTTP. Use it only on a trusted network or a private VPN such as
   Tailscale. Do not expose it to the internet.
 
+## Multi-repository workspace
+
+A workspace runs one Hub, one membership list, and one dashboard for several Git repositories.
+Each checkout belongs to a registered repository. Claims, wait lists, approvals, and project memory
+stay scoped to that repository, so `src/index.ts` in `api` and `web` can be edited independently.
+
+On the host, from a directory for the workspace manifest:
+
+```bash
+synapse workspace init "Product engineering" --repos api,web,mobile --hub-url http://192.168.1.20:4747
+synapse workspace start --host 0.0.0.0
+# In another terminal, from the same manifest directory
+synapse workspace invite ayse
+```
+
+Each teammate redeems one invite for the workspace. In each checkout, they then connect the checkout
+to its repository ID. The host can run `connect` with the workspace key created by `init`.
+
+```bash
+synapse workspace join http://192.168.1.20:4747 <code>
+synapse workspace list http://192.168.1.20:4747
+cd /path/to/web
+synapse workspace connect http://192.168.1.20:4747 web --strict
+synapse doctor
+```
+
+Open the Hub URL and sign in with the key in `~/.synapse/workspaces`. The **Now** view shows active claims,
+overlaps, and pending approvals across repositories. Select a repository for its live activity, approvals,
+handoffs, and memory. Revoking a teammate's key applies across the workspace.
+
+To hand an API change to a client team, call `send_agent_handoff` from the `api` checkout with `toRepo: "web"`,
+a summary of the change, and a Definition of Done. `relatedFiles` refer to paths in `web`. The task appears in
+the destination's Handoffs view and MCP pulse with `api` as the source. Omit `toRepo` for an ordinary local handoff.
+
+Run `synapse workspace add <repo>` on the host and restart the Hub to serve a new repository. Use
+`synapse workspace backup` to back up the workspace database, or `--db <path>` for a custom database path.
+The workspace manifest contains no keys. To bring in existing data, stop the standalone Hub, take a backup,
+include its existing project ID in `--repos`, and start the workspace with `--db /path/to/backup.db`. Have the
+team redeem fresh workspace invites and connect each checkout. Standalone `synapse hub start` still serves one project.
+
 ## Monorepo Architecture
 
 | Package | Responsibility |
@@ -158,9 +205,8 @@ approval requests (admin key only), handoffs, team memory and the audit log.
 ## Development & Verification
 
 See [Coordination contract v1](docs/COORDINATION_CONTRACT_V1.md) for the exact
-guarantees, executable two-client acceptance scenario, compatibility notes and
-independent IDE-agent pilot criteria. WIP conflicts are advisory warnings; agents
-must honor them before editing files.
+guarantees, executable two-client acceptance scenarios, compatibility notes and
+independent IDE-agent pilot criteria. Advisory clients must honor conflict warnings before editing files.
 
 ```bash
 npm run build

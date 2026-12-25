@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { bridgeServer } from './adapters.js';
 import { HookTool } from './hook-events.js';
 
@@ -101,17 +102,11 @@ function installHooks(cwd: string, tool: HookTool, strict: boolean): void {
 
 const TOML_START = '# synapse:start';
 const TOML_END = '# synapse:end';
+const CODEX_CONFIG = '.codex/config.toml';
 
-/** Codex keeps its servers in TOML, so only a marked block is written and replaced. */
-function installCodexServer(cwd: string): void {
-  const file = path.join(cwd, '.codex', 'config.toml');
-  const existing = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
-  const start = existing.indexOf(TOML_START);
-  const end = existing.indexOf(TOML_END, start);
-  const rest = start >= 0 && end >= 0 ? existing.slice(0, start) + existing.slice(end + TOML_END.length) : existing;
-  if (/^\s*\[mcp_servers\.("?)synapse\1[\].]/m.test(rest)) throw new Error('already has its own synapse server');
+function codexServerBlock(cwd: string): string {
   const { command, args, env } = bridgeServer(cwd);
-  const block = [
+  return [
     TOML_START,
     '[mcp_servers.synapse]',
     `command = ${JSON.stringify(command)}`,
@@ -120,6 +115,17 @@ function installCodexServer(cwd: string): void {
     ...Object.entries(env).map(([k, v]) => `${k} = ${JSON.stringify(v)}`),
     TOML_END,
   ].join('\n');
+}
+
+/** Codex keeps its servers in TOML, so only a marked block is written and replaced. */
+function installCodexServer(cwd: string): void {
+  const file = path.join(cwd, CODEX_CONFIG);
+  const existing = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+  const start = existing.indexOf(TOML_START);
+  const end = existing.indexOf(TOML_END, start);
+  const rest = start >= 0 && end >= 0 ? existing.slice(0, start) + existing.slice(end + TOML_END.length) : existing;
+  if (/^\s*\[mcp_servers\.("?)synapse\1[\].]/m.test(rest)) throw new Error('already has its own synapse server');
+  const block = codexServerBlock(cwd);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   // Tables go last: a plain key after them would become part of the table.
   fs.writeFileSync(file, `${rest.trim() ? `${rest.trim()}\n\n` : ''}${block}\n`, 'utf8');
@@ -192,7 +198,7 @@ export function setupTools(cwd: string, opts: SetupOptions): SetupResult {
   }
   if (opts.servers) {
     for (const tool of opts.tools) {
-      const file = tool === 'codex' ? '.codex/config.toml' : MCP_FILES[tool]?.file;
+      const file = tool === 'codex' ? CODEX_CONFIG : MCP_FILES[tool]?.file;
       if (file) attempt(file, () => installServer(cwd, tool));
     }
   }
@@ -201,4 +207,56 @@ export function setupTools(cwd: string, opts: SetupOptions): SetupResult {
     skipped: [...skipped].map(([file, reason]) => ({ file, reason })),
     tracked: [...written].filter((file) => keepLocal(cwd, file)),
   };
+}
+
+export interface ToolCheck { name: string; pass: boolean; detail: string }
+
+/** Checks the files Synapse installs. Client trust and user-level settings are controlled by the client. */
+export function checkToolSetup(cwd: string, tool: HookTool): ToolCheck[] {
+  const check = (name: string, file: string, inspect: (raw: string) => string | undefined): ToolCheck => {
+    const result = { name: `${tool}-${name}`, pass: false, detail: `${file} is missing or unreadable` };
+    try {
+      const detail = inspect(fs.readFileSync(path.join(cwd, file), 'utf8'));
+      if (detail) return { ...result, pass: true, detail };
+      return { ...result, detail: `Synapse configuration missing, disabled or out of date in ${file}. Run synapse setup --tools ${tool}.` };
+    } catch {
+      return result;
+    }
+  };
+
+  const checks = [check('hooks', HOOK_FILES[tool], (raw) => {
+    const settings = JSON.parse(raw);
+    if (settings?.disableAllHooks === true || settings?.hooksConfig?.enabled === false) return;
+    const mode = [true, false].find((strict) => Object.entries(hookEntries(tool, strict)).every(([event, expected]) => {
+      const entries: unknown = settings?.hooks?.[event];
+      return Array.isArray(entries) && entries.some((entry) => isDeepStrictEqual(entry, expected));
+    }));
+    if (mode === undefined) return;
+    if (tool === 'codex') {
+      const config = path.join(cwd, CODEX_CONFIG);
+      if (fs.existsSync(config)) {
+        const features = fs.readFileSync(config, 'utf8').match(/^\[features\][^\S\n]*\r?\n([^[]*)/m)?.[1];
+        if (/^\s*(?:codex_)?hooks\s*=\s*false\b/m.test(features ?? '')) return;
+      }
+    }
+    const trust = tool === 'codex' ? ' Use /hooks in Codex to check trust.' : '';
+    return `${HOOK_FILES[tool]} (${mode ? 'strict' : 'advisory'}). Confirm execution in the client.${trust}`;
+  })];
+
+  const target = MCP_FILES[tool];
+  if (tool === 'codex') {
+    checks.push(check('mcp', CODEX_CONFIG, (raw) => raw.replaceAll('\r\n', '\n').includes(codexServerBlock(cwd))
+      ? `${CODEX_CONFIG} registers the Synapse stdio bridge`
+      : undefined));
+  } else if (target) {
+    checks.push(check('mcp', target.file, (raw) => {
+      const config = JSON.parse(raw)?.[target.key]?.synapse;
+      const expected = bridgeServer(cwd);
+      if (config?.command !== expected.command || !isDeepStrictEqual(config.args, expected.args)) return;
+      if (Object.entries(expected.env).some(([key, value]) => config.env?.[key] !== value)) return;
+      if (tool === 'copilot' && config.type !== 'stdio') return;
+      return `${target.file} registers the Synapse stdio bridge`;
+    }));
+  }
+  return checks;
 }
