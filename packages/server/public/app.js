@@ -11,6 +11,7 @@ let selectedRepo;
 let navigation = 0;
 let sheetRequest = 0;
 let inboxScope = 'mine';
+let seenNotices;
 
 function el(tag, attrs = {}, ...kids) {
   const node = document.createElement(tag);
@@ -52,6 +53,7 @@ function showGate(message = '') {
   workspace = undefined;
   selectedRepo = undefined;
   inboxScope = 'mine';
+  seenNotices = undefined;
   $('main').inert = false;
   $('team-btn').disabled = false;
   $('app').hidden = true;
@@ -82,6 +84,7 @@ async function start() {
   $('team-btn').hidden = me.role !== 'admin';
   $('inbox-tab').hidden = !workspace;
   $('clients-tab').hidden = !workspace;
+  $('notifications-tab').hidden = !workspace || !me.personal;
   showView('now');
   listen();
   timer = setInterval(safeRefresh, 15000); // leases expire without an event
@@ -98,6 +101,57 @@ async function refresh() {
   render();
   if (!$('view-inbox').hidden) await refreshInbox();
   if (!$('view-clients').hidden) await refreshClients();
+  if (workspace && me.personal) await refreshNotifications();
+}
+
+async function refreshNotifications() {
+  const page = navigation;
+  try {
+    const result = await request('', '/workspace/notifications');
+    if (page !== navigation) return;
+    const notices = [
+      ...result.priority.map((item) => [item.key, `${item.repo} · ${item.title}`]),
+      ...result.events.map((item) => [`event:${item.repo}:${item.seq}`, `${item.repo} · ${item.summary}`]),
+      ...result.digests.map((item) => [`digest:${item.repo}:${item.day}`, `${item.repo} · Daily digest is ready`]),
+    ];
+    const newNotices = seenNotices ? notices.filter(([key]) => !seenNotices.has(key)) : notices.slice(0, result.priority.length);
+    seenNotices = new Set(notices.map(([key]) => key));
+    for (const [, message] of newNotices.slice(0, 3)) {
+      const toast = el('div', { class: 'toast' }, message);
+      $('toasts').append(toast);
+      setTimeout(() => toast.remove(), 6000);
+    }
+    if ($('view-notifications').hidden) return;
+    const preferences = el('div', {}, el('h2', {}, 'Repository preferences'), ...result.preferences.map(({ repo, mode }) => {
+      const status = el('small', { class: 'error', role: 'status' });
+      const select = el('select', { class: 'chip', 'aria-label': `${repo} notifications` },
+        el('option', { value: 'instant' }, 'Instant'), el('option', { value: 'daily' }, 'Daily digest'));
+      select.value = mode;
+      select.addEventListener('change', async () => {
+        try {
+          await request('', '/workspace/notification-preferences', { method: 'PUT', body: JSON.stringify({ repo, mode: select.value }) });
+          await refreshNotifications();
+        } catch (err) { select.value = mode; status.textContent = err.message; }
+      });
+      return el('p', { class: 'notice-setting' }, el('strong', {}, repo), select, status);
+    }));
+    const priority = result.priority.map((item) => el('button', { class: 'inbox-item', onclick: () => item.handoffId
+      ? openHandoff({ id: item.handoffId, title: item.title, repo: item.repo })
+      : showImpact(item.file, `/repos/${encodeURIComponent(item.repo)}`) },
+    el('strong', {}, item.title), el('span', { class: 'soft' }, item.offerUntil ? `${item.repo} · until ${time(item.offerUntil)}` : item.repo)));
+    const events = result.events.map((item) => el('div', { class: 'card' }, el('strong', {}, item.repo), item.summary,
+      el('time', { class: 'soft', datetime: item.timestamp }, new Date(item.timestamp).toLocaleString())));
+    const actionText = { 'wip.claimed': 'work claims', 'wip.released': 'releases', 'guard.warned': 'overlap warnings',
+      'handoff.created': 'handoffs', 'handoff.taken': 'handoffs taken', 'handoff.updated': 'handoff updates',
+      'contract.proposed': 'contract proposals', 'approval.approve': 'approvals', 'approval.reject': 'rejections' };
+    const digests = result.digests.map((item) => el('div', { class: 'card' }, el('strong', {}, `${item.repo} · ${item.day}`),
+      item.counts.map(({ action, count }) => `${count} ${actionText[action] ?? action}`).join(' · ')));
+    fill('notifications', [el('h2', {}, 'Priority'), ...(priority.length ? priority : [empty('No priority items.')]),
+      el('h2', {}, 'Instant activity'), ...(events.length ? events : [empty('No recent activity.')]),
+      el('h2', {}, 'Daily digests'), ...(digests.length ? digests : [empty('No activity in the last completed day.')]), preferences], '');
+  } catch (err) {
+    if (page === navigation && !$('view-notifications').hidden) fill('notifications', [], err.message);
+  }
 }
 
 async function refreshInbox() {
@@ -177,7 +231,8 @@ async function listen() {
   const { signal } = stream;
   while (!signal.aborted) {
     try {
-      const res = await fetch(`${repoPrefix()}/api/v1/events`, { headers: { authorization: `Bearer ${token}` }, signal });
+      const endpoint = workspace ? '/api/v1/workspace/events' : `${repoPrefix()}/api/v1/events`;
+      const res = await fetch(endpoint, { headers: { authorization: `Bearer ${token}` }, signal });
       if (!res.ok) throw new Error('stream refused');
       setLink(true);
       const reader = res.body.getReader();
@@ -296,7 +351,7 @@ let known;
 let knownFree;
 function announce() {
   const now = new Set(data.conflicts.map((c) => `${c.file}|${c.members.join()}`));
-  if (known) {
+  if (known && !me.personal) {
     for (const c of data.conflicts.filter((c) => !known.has(`${c.file}|${c.members.join()}`))) {
       const toast = el('div', { class: 'toast' }, `${list(c.members)} just overlapped on ${base(c.file)}`);
       $('toasts').append(toast);
@@ -568,6 +623,7 @@ function showView(name) {
   movePill();
   if (name === 'inbox') void refreshInbox();
   if (name === 'clients') void refreshClients();
+  if (name === 'notifications') void refreshNotifications();
 }
 function movePill() {
   const tab = document.querySelector('#tabs [aria-selected=true]');

@@ -73,6 +73,8 @@ function hashPayload(payload: unknown): string {
 }
 
 type SqlRow = Record<string, unknown>;
+const NOTICE_ACTIONS = `action IN ('wip.claimed', 'wip.released', 'guard.warned', 'handoff.created', 'handoff.taken',
+  'handoff.updated', 'contract.proposed', 'approval.approve', 'approval.reject')`;
 
 /** Keeps only entries for claimed files, under the same normalized paths. */
 function normalizeSymbols(
@@ -1917,6 +1919,18 @@ export class SqliteStorage implements StoragePort {
       .prepare('SELECT value FROM hub_state WHERE project_id = ? AND key = ?')
       .get(projectId, key) as SqlRow | undefined;
     return row && String(row.value);
+  }
+
+  recentNoticeEvents(projectId: string, sinceIso: string) {
+    const rows = this.db.prepare(`SELECT seq, timestamp, summary FROM audit_events WHERE project_id = ? AND timestamp >= ?
+      AND ${NOTICE_ACTIONS} ORDER BY timestamp DESC, seq DESC LIMIT 8`).all(projectId, sinceIso) as SqlRow[];
+    return rows.map((row) => ({ seq: Number(row.seq), timestamp: String(row.timestamp), summary: String(row.summary) }));
+  }
+
+  noticeDigest(projectId: string, sinceIso: string, untilIso: string) {
+    const rows = this.db.prepare(`SELECT action, COUNT(*) AS count FROM audit_events WHERE project_id = ? AND timestamp >= ?
+      AND timestamp < ? AND ${NOTICE_ACTIONS} GROUP BY action ORDER BY action`).all(projectId, sinceIso, untilIso) as SqlRow[];
+    return rows.map((row) => ({ action: String(row.action), count: Number(row.count) }));
   }
 
   setHubState(projectId: string, key: string, value: string): void {

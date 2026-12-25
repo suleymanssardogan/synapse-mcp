@@ -30,6 +30,7 @@
       <button role="tab" data-view="tasks">Handoffs</button>
       <button role="tab" data-view="memory">Memory</button>
       <button role="tab" data-view="clients" id="clients-tab" hidden>Clients</button>
+      <button role="tab" data-view="notifications" id="notifications-tab" hidden>Notifications</button>
     </nav>
     <div class="me">
       <span id="link" class="lamp" title="Connection">connecting</span>
@@ -82,6 +83,10 @@
     <section data-panel="clients" id="view-clients" hidden>
       <div class="hero"><h1>Client activity</h1><p class="soft">Last hook report accepted by the Hub.</p></div>
       <div id="clients" aria-live="polite"></div>
+    </section>
+    <section data-panel="notifications" id="view-notifications" hidden>
+      <div class="hero"><h1>Notifications</h1></div>
+      <div id="notifications"></div>
     </section>
   </main>
 </div>
