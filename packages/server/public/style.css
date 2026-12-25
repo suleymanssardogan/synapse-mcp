@@ -50,6 +50,8 @@ section{animation:in .35s var(--ease)}
 .inbox-item{width:100%;display:flex;justify-content:space-between;flex-wrap:wrap;gap:7px;text-align:left;padding:12px 16px;margin-bottom:6px;border:1px solid var(--line);border-radius:14px;background:var(--card)}
 .inbox-item:hover{background:var(--sunk)}
 #inbox-scope [aria-pressed="true"]{background:var(--ink);color:var(--bg)}
+.handoff-check{display:flex;align-items:center;gap:8px;margin:8px 0}
+.handoff-check input{width:auto}
 select.chip{font:inherit;color:inherit;max-width:min(220px,45vw)}
 .card,.person,.col article,details{background:var(--card);border:1px solid var(--line);border-radius:20px;box-shadow:var(--shadow)}
 .card.conflict{display:flex;flex-wrap:wrap;gap:14px;align-items:center;justify-content:space-between;padding:18px 22px;margin-bottom:14px;box-shadow:0 0 0 4px var(--warn-glow),0 10px 40px var(--warn-glow);border-color:transparent}

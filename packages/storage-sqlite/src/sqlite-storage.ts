@@ -1345,9 +1345,41 @@ export class SqliteStorage implements StoragePort {
         payload: { assigneeId: input.assignee?.id },
         summary: input.assignee ? `Assigned "${current.title}" to ${input.assignee.name}` : `Cleared the assignee of "${current.title}"`,
       });
-      this.db.prepare(`UPDATE handoffs SET assignee_id = ?, assignee_name = ?, version = ?, seq = ?, updated_at = ?
+      this.db.prepare(`UPDATE handoffs SET assignee_id = ?, assignee_name = ?, work_branch = NULL, version = ?, seq = ?, updated_at = ?
         WHERE project_id = ? AND id = ? AND version = ?`)
         .run(input.assignee?.id ?? null, input.assignee?.name ?? null, current.version + 1, seq, now, input.projectId, current.id, current.version);
+      return this.getHandoff(input.projectId, current.id)!;
+    });
+  }
+
+  workOnHandoff(input: Parameters<StoragePort['workOnHandoff']>[0]): AgentHandoff {
+    return this.withTransaction(() => {
+      const { change, member } = input;
+      const current = this.getHandoff(input.projectId, input.handoffId);
+      if (!current) throw new NotFoundError('handoff', input.handoffId);
+      if (current.assignee && current.assignee.id !== member.id) throw new ForbiddenError('This handoff is assigned to another member');
+      if (current.toAgentId && !current.assignee) throw new VerificationGateError('Ask an admin to assign this agent-directed handoff first');
+      if (current.version !== input.expectedVersion) throw new ConcurrencyConflictError('handoff', current.id, input.expectedVersion);
+      const taking = 'branch' in change;
+      if (current.status !== 'in_progress' && !(taking && current.status === 'open')) {
+        throw new VerificationGateError('This handoff is not available for that action');
+      }
+      if (current.status === 'in_progress' && !current.assignee) throw new VerificationGateError('Ask an admin to assign this handoff first');
+      if ('checks' in change && change.checks.length !== current.dodChecklist.length) {
+        throw new VerificationGateError('Checklist must match the current handoff');
+      }
+      const branch = 'branch' in change ? change.branch : current.workBranch;
+      const checklist = 'checks' in change ? current.dodChecklist.map((item, i) => ({ ...item, verified: change.checks[i]! })) : current.dodChecklist;
+      const seq = this.appendAudit({
+        projectId: input.projectId, actorType: 'agent', actorId: member.name,
+        action: taking ? 'handoff.taken' : 'handoff.checklist', targetKind: 'handoff', targetId: current.id,
+        payload: { memberId: member.id, branch, verified: checklist.filter((item) => item.verified).length },
+        summary: taking ? `${member.name} took up "${current.title}"` : `${member.name} updated the checklist for "${current.title}"`,
+      });
+      this.db.prepare(`UPDATE handoffs SET assignee_id = ?, assignee_name = ?, work_branch = ?, dod_checklist_json = ?,
+        status = 'in_progress', version = ?, seq = ?, updated_at = ? WHERE project_id = ? AND id = ? AND version = ?`)
+        .run(member.id, member.name, branch ?? null, JSON.stringify(checklist), current.version + 1, seq, nowIso(), input.projectId, current.id, current.version);
+      this.syncGraphStatus(input.projectId, 'handoff', current.id, 'in_progress');
       return this.getHandoff(input.projectId, current.id)!;
     });
   }
@@ -2174,6 +2206,7 @@ export class SqliteStorage implements StoragePort {
       toRole: String(r.to_role),
       toAgentId: r.to_agent_id ? String(r.to_agent_id) : undefined,
       assignee: r.assignee_id ? { id: String(r.assignee_id), name: String(r.assignee_name) } : undefined,
+      workBranch: r.work_branch ? String(r.work_branch) : undefined,
       title: String(r.title),
       summary: String(r.summary),
       snippet: r.snippet ? String(r.snippet) : undefined,
