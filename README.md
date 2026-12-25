@@ -189,6 +189,10 @@ on a path end, the oldest entry has 90 seconds to reserve it through a strict ed
 advances to the next member. Use `synapse release-file <file>` to release only that path from your claims.
 The Inbox displays your queue position and active offers.
 
+Open a handoff and choose **Take handoff** with your working branch to start it. The same view shows
+status, branch and checklist. The assignee can save checklist progress and complete the handoff under
+the destination repository's approval policy.
+
 To hand an API change to a client team, call `send_agent_handoff` from the `api` checkout with `toRepo: "web"`,
 a summary of the change, and a Definition of Done. `relatedFiles` refer to paths in `web`. The task appears in
 the destination's Handoffs view and MCP pulse with `api` as the source. Omit `toRepo` for an ordinary local handoff.

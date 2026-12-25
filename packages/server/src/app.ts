@@ -704,6 +704,7 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
       workspaceId: workspace?.id,
       role: req.actorRole,
       personal: workspace ? Boolean(req.member) : undefined,
+      memberId: workspace ? req.member?.id : undefined,
       name: req.member?.name ?? (req.actorRole === 'admin' ? 'admin' : 'shared agent'),
     }));
 
@@ -1004,9 +1005,25 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
       return record;
     });
 
-    api.patch('/handoffs/:id', async (req: AuthedRequest) => {
+    if (workspace) api.patch('/handoffs/:id/work', async (req: AuthedRequest, reply) => {
+      if (!req.member) return forbidden(reply, 'Use your personal workspace key to work on a handoff');
+      const { id } = req.params as { id: string };
+      const body = z.object({ expectedVersion: z.number().int().positive(), change: z.union([
+        z.strictObject({ branch: z.string().trim().min(1).max(255).regex(/^[^\s]+$/) }),
+        z.strictObject({ checks: z.array(z.boolean()) }),
+      ]) }).parse(req.body);
+      const record = storage.workOnHandoff({ ...body, projectId, handoffId: id, member: req.member });
+      events.emit('event', { type: 'handoff.updated', data: record });
+      return record;
+    });
+
+    api.patch('/handoffs/:id', async (req: AuthedRequest, reply) => {
       const { id } = req.params as { id: string };
       const body = UpdateHandoffBody.parse(req.body);
+      const assignedTo = workspace && storage.getHandoff(projectId, id)?.assignee?.id;
+      if (assignedTo && req.actorRole !== 'admin' && req.member?.id !== assignedTo) {
+        return forbidden(reply, 'This handoff is assigned to another member');
+      }
       // Security: actorType is NEVER trusted from client body; it is derived strictly from token role.
       const actorType = req.actorRole === 'admin' ? 'human' : 'agent';
       const updated = storage.updateHandoff({

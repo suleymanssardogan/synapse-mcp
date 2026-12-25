@@ -399,12 +399,55 @@ function openHandoff(item) {
   const prefix = `/repos/${encodeURIComponent(item.repo)}`;
   return showSheet(item.title, () => request(prefix, `/context/handoff/${encodeURIComponent(item.id)}`), (task) => [
     el('p', { class: 'soft' }, `${task.fromProjectId ? `${task.fromProjectId} → ` : ''}${item.repo} · ${task.assignee?.name ?? task.toAgentId ?? task.toRole}`),
+    el('p', { class: 'soft' }, `${label(task.status.replaceAll('_', ' '))}${task.workBranch ? ` · ${task.workBranch}` : ''}`),
     el('p', {}, task.summary),
     ...(task.sourcePr ? [el('a', { href: task.sourcePr, rel: 'noreferrer', target: '_blank' }, 'Source pull request')] : []),
-    ...(task.dodChecklist.length ? [el('ul', {}, ...task.dodChecklist.map((check) => el('li', {},
+    ...(task.dodChecklist.length && !(task.status === 'in_progress' && canWorkOnHandoff(task)) ? [el('ul', {}, ...task.dodChecklist.map((check) => el('li', {},
       check.item, el('span', { class: 'badge' }, check.verified ? 'Done' : 'Open'))))] : []),
+    ...(canWorkOnHandoff(task) ? [handoffWork(item, task, prefix)] : []),
     ...(me.role === 'admin' && !['done', 'rejected'].includes(task.status) ? [assigneeEditor(item, task, prefix)] : []),
   ]);
+}
+
+function canWorkOnHandoff(task) {
+  return me.personal && ((task.status === 'open' && !task.assignee && !task.toAgentId) ||
+    (['open', 'in_progress'].includes(task.status) && task.assignee?.id === me.memberId));
+}
+
+function handoffWork(item, task, prefix) {
+  const basePath = `/handoffs/${encodeURIComponent(task.id)}`;
+  const status = el('p', { class: 'error', role: 'status' });
+  const branch = el('input', { 'aria-label': 'Working branch', placeholder: 'Working branch', maxlength: '255', value: task.workBranch ?? '' });
+  const actions = el('div', { class: 'actions' });
+  const run = async (path, body) => {
+    for (const button of actions.querySelectorAll('button')) button.disabled = true;
+    try {
+      await request(prefix, path, { method: 'PATCH', body: JSON.stringify({ expectedVersion: task.version, ...body }) });
+      if (!$('sheet').open || !actions.isConnected) return;
+      await openHandoff(item);
+      await refreshInbox();
+    } catch (err) {
+      status.textContent = err.status === 409 ? 'The handoff changed. Reopen it and try again.' : err.message;
+      for (const button of actions.querySelectorAll('button')) button.disabled = false;
+    }
+  };
+  const checks = task.dodChecklist.map((check) => {
+    const box = el('input', { type: 'checkbox' });
+    box.checked = check.verified;
+    return { box, node: el('label', { class: 'handoff-check' }, box, check.item) };
+  });
+  actions.append(el('button', { class: 'primary', onclick: () => {
+    if (!branch.value.trim()) { branch.focus(); return; }
+    void run(`${basePath}/work`, { change: { branch: branch.value.trim() } });
+  } }, task.status === 'open' ? 'Take handoff' : 'Update branch'));
+  if (task.status === 'in_progress') {
+    if (checks.length) actions.append(el('button', { class: 'chip', onclick: () =>
+      run(`${basePath}/work`, { change: { checks: checks.map(({ box }) => box.checked) } }) }, 'Save checklist'));
+    actions.append(el('button', { class: 'chip', onclick: () => run(basePath, {
+      actorId: me.name, status: 'done', dodChecklist: task.dodChecklist.map((check, i) => ({ ...check, verified: checks[i].box.checked })),
+    }) }, 'Complete handoff'));
+  }
+  return el('div', {}, branch, ...(task.status === 'in_progress' ? checks.map(({ node }) => node) : []), actions, status);
 }
 
 function assigneeEditor(item, task, prefix) {
