@@ -198,6 +198,9 @@ version, decisions, changed paths, reported test results and the next step. The 
 the handoff. The incoming agent can open it with `get_context_detail` using `kind: "handoff"` in the
 destination checkout. Reassignment preserves the saved card and its branch.
 
+See the [five-person workspace pilot](docs/WORKSPACE_PILOT.md) for the two fixture scenarios, the scripted
+control, and reporting for native-client observations.
+
 Sign in with a personal key to open **Notifications**. Each repo can show instant dashboard activity or a
 digest for the last completed day in the Hub's time zone. Directly assigned handoffs and active queue offers
 always appear as priority notifications. The preferences apply to the workspace dashboard.
