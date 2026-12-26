@@ -21,7 +21,7 @@ import { installPrComment } from './pr-comment.js';
 import { TOOLS, SetupResult, parseTools, setupTools } from './tools.js';
 import { askForFile, collectFreed } from './wait.js';
 import { syncOnce } from './watch.js';
-import { addWorkspaceRepo, backupWorkspace, connectWorkspaceRepo, initWorkspace, inviteToWorkspace, joinWorkspace, listWorkspaceAccess, listWorkspaceRepos, listWorkspaceSubscriptions, setWorkspaceAccess, setWorkspaceSubscription, startWorkspace } from './workspace.js';
+import { addWorkspaceRepo, backupWorkspace, configureWorkspaceGithubRepo, connectWorkspaceRepo, initWorkspace, inviteToWorkspace, joinWorkspace, listWorkspaceAccess, listWorkspaceRepos, listWorkspaceSubscriptions, setWorkspaceAccess, setWorkspaceSubscription, startWorkspace } from './workspace.js';
 import { workspacePrStatus } from './workspace-pr-status.js';
 
 function reportSetup(tools: readonly HookTool[], result: SetupResult): void {
@@ -171,6 +171,12 @@ workspace.command('access <url>')
   .description('List explicit repository grants (admin)')
   .action(async (url) => {
     for (const row of await listWorkspaceAccess(url)) console.log(`${row.member}\t${row.repo}\t${row.role}`);
+  });
+workspace.command('github-repo <url> <repo> <githubRepo>')
+  .description('Set the GitHub owner/repo used for handoff links (admin)')
+  .action(async (url, repo, githubRepo) => {
+    const result = await configureWorkspaceGithubRepo(url, repo, githubRepo);
+    console.log(`${result.repo} uses ${result.githubRepo}.`);
   });
 workspace.command('pr-status <url>')
   .description('Preview the workspace status for a GitHub pull request')

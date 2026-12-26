@@ -3,7 +3,7 @@ import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
-  ContractSubscription, ContractSubscriptionSchema, PrivacyMode, PrivacyModeSchema, RepoAccessRole, RepoAccessRoleSchema, RepoIdSchema, SynapseConfigSchema, SynapseCredentialsSchema,
+  ContractSubscription, ContractSubscriptionSchema, GitHubRepoSchema, PrivacyMode, PrivacyModeSchema, RepoAccessRole, RepoAccessRoleSchema, RepoIdSchema, SynapseConfigSchema, SynapseCredentialsSchema,
   WorkflowProfile, WorkflowProfileSchema, WorkspaceIdSchema, WorkspaceReposSchema,
 } from '@synapse-mcp/core';
 import { createWorkspaceServer, notifierFromEnv, parseSummaryTime } from '@synapse-mcp/server';
@@ -110,6 +110,7 @@ export async function startWorkspace(opts: { cwd: string; dbPath?: string; host?
     app = createWorkspaceServer({
       ...config, storage, agentToken, adminToken, logger: opts.logger ?? true,
       notify: notifierFromEnv(), dailySummaryAt: parseSummaryTime(process.env.SYNAPSE_DAILY_SUMMARY), teamPackage: buildTeamPackage,
+      githubToken: process.env.SYNAPSE_GITHUB_TOKEN,
     });
     app.addHook('onClose', async () => storage.close());
     const advertised = new URL(config.hubUrl);
@@ -180,6 +181,14 @@ export async function setWorkspaceAccess(input: string, member: string, repo: st
   const token = resolveToken({ projectId: url, workspaceId }, 'admin');
   const schema = AccessEntry.extend({ role: RepoAccessRoleSchema.nullable(), reviewerKey: z.string().optional() });
   return request(url, '/api/v1/workspace/access', schema, { token, body: schema.parse({ member, repo, role }), method: 'PUT' });
+}
+
+export async function configureWorkspaceGithubRepo(input: string, repo: string, githubRepo: string) {
+  const url = hubBase(input);
+  const { workspaceId } = await request(url, '/health', WorkspaceIdentity);
+  const token = resolveToken({ projectId: url, workspaceId }, 'admin');
+  const schema = z.object({ repo: RepoIdSchema, githubRepo: GitHubRepoSchema });
+  return request(url, '/api/v1/workspace/github-repo', schema, { token, body: schema.parse({ repo, githubRepo }), method: 'PUT' });
 }
 
 export async function setWorkspaceSubscription(input: string, item: ContractSubscription, remove = false) {

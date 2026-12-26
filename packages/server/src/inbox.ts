@@ -5,6 +5,7 @@ export function buildWorkspaceInbox(storage: StoragePort, repos: readonly string
     repo, id: handoff.id, title: handoff.title, fromRepo: handoff.fromProjectId,
     to: handoff.assignee?.name ?? handoff.toAgentId ?? handoff.toRole, updatedAt: handoff.updatedAt,
     assignedToMe: member !== undefined && handoff.assignee?.id === member.id,
+    pullRequestState: handoff.workPullRequest?.state,
   }))).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   const approvals = repos.flatMap((repo) => storage.listPendingApprovals(repo).map((item) => ({
     repo, ...item,

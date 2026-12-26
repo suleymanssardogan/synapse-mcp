@@ -29,6 +29,7 @@ import {
   GraphScope,
   HandoffStatus,
   HookObservation,
+  LinkedPullRequest,
   INACTIVE_GRAPH_STATUSES,
   InvalidStateTransitionError,
   NotFoundError,
@@ -1406,6 +1407,32 @@ export class SqliteStorage implements StoragePort {
     });
   }
 
+  listTrackedHandoffPullRequests(projectId: string): AgentHandoff[] {
+    const rows = this.db.prepare(`SELECT * FROM handoffs WHERE project_id = ? AND work_pr_json IS NOT NULL
+      AND json_extract(work_pr_json, '$.state') != 'merged' ORDER BY id`).all(projectId) as SqlRow[];
+    return rows.map((row) => this.mapHandoff(row));
+  }
+
+  setHandoffPullRequest(projectId: string, handoffId: string, expectedVersion: number, pullRequest: LinkedPullRequest): AgentHandoff {
+    return this.withTransaction(() => {
+      const current = this.getHandoff(projectId, handoffId);
+      if (!current) throw new NotFoundError('handoff', handoffId);
+      if (current.version !== expectedVersion) throw new ConcurrencyConflictError('handoff', handoffId, expectedVersion);
+      const before = current.workPullRequest;
+      const content = JSON.stringify(pullRequest);
+      if (before?.url === pullRequest.url && before.state === pullRequest.state && before.headBranch === pullRequest.headBranch && before.headRepo === pullRequest.headRepo) {
+        this.db.prepare('UPDATE handoffs SET work_pr_json = ? WHERE project_id = ? AND id = ?').run(content, projectId, handoffId);
+        return { ...current, workPullRequest: pullRequest };
+      }
+      const seq = this.appendAudit({ projectId, actorType: 'system', actorId: 'github', action: 'handoff.pull-request',
+        targetKind: 'handoff', targetId: handoffId, payload: { url: pullRequest.url, state: pullRequest.state },
+        summary: `Pull request for "${current.title}" is ${pullRequest.state}` });
+      this.db.prepare('UPDATE handoffs SET work_pr_json = ?, version = ?, seq = ?, updated_at = ? WHERE project_id = ? AND id = ?')
+        .run(content, current.version + 1, seq, nowIso(), projectId, handoffId);
+      return this.getHandoff(projectId, handoffId)!;
+    });
+  }
+
   updateHandoff(input: UpdateHandoffInput): AgentHandoff {
     return this.withTransaction(() => {
       const current = this.getHandoff(input.projectId, input.handoffId);
@@ -2242,6 +2269,7 @@ export class SqliteStorage implements StoragePort {
       assignee: r.assignee_id ? { id: String(r.assignee_id), name: String(r.assignee_name) } : undefined,
       workBranch: r.work_branch ? String(r.work_branch) : undefined,
       checkpoint: r.checkpoint_json ? JSON.parse(String(r.checkpoint_json)) as AgentHandoff['checkpoint'] : undefined,
+      workPullRequest: r.work_pr_json ? JSON.parse(String(r.work_pr_json)) as AgentHandoff['workPullRequest'] : undefined,
       title: String(r.title),
       summary: String(r.summary),
       snippet: r.snippet ? String(r.snippet) : undefined,
