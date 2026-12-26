@@ -67,6 +67,8 @@ export type DecisionEngineConfig = z.infer<typeof DecisionEngineConfigSchema>;
 
 export const WorkspaceIdSchema = z.uuid();
 export const RepoIdSchema = z.string().max(64).regex(/^[a-z0-9]+(?:[._-][a-z0-9]+)*$/);
+export const RepoAccessRoleSchema = z.enum(['guest', 'member', 'maintainer']);
+export type RepoAccessRole = z.infer<typeof RepoAccessRoleSchema>;
 export const PullRequestUrlSchema = z.string().trim()
   .regex(/^https:\/\/github\.com\/[a-z0-9][a-z0-9-]*\/(?!\.{1,2}\/)[\w.-]+\/pull\/[1-9]\d*$/i, 'Expected a GitHub pull request URL')
   .transform((url) => url.toLowerCase());

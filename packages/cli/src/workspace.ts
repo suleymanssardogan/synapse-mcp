@@ -3,7 +3,7 @@ import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
-  ContractSubscription, ContractSubscriptionSchema, PrivacyMode, PrivacyModeSchema, RepoIdSchema, SynapseConfigSchema, SynapseCredentialsSchema,
+  ContractSubscription, ContractSubscriptionSchema, PrivacyMode, PrivacyModeSchema, RepoAccessRole, RepoAccessRoleSchema, RepoIdSchema, SynapseConfigSchema, SynapseCredentialsSchema,
   WorkflowProfile, WorkflowProfileSchema, WorkspaceIdSchema, WorkspaceReposSchema,
 } from '@synapse-mcp/core';
 import { createWorkspaceServer, notifierFromEnv, parseSummaryTime } from '@synapse-mcp/server';
@@ -22,6 +22,7 @@ const WorkspaceConfigSchema = WorkspaceIdentity.extend({
   name: z.string().trim().min(1).max(80),
   hubUrl: z.string().url(),
   repos: WorkspaceReposSchema,
+  restricted: z.boolean().default(false),
   privacyMode: PrivacyModeSchema.default('metadata-only'),
   workflowProfile: WorkflowProfileSchema.default('balanced'),
 });
@@ -39,7 +40,7 @@ function hubBase(input: string): string {
   return url.href.replace(/\/+$/, '');
 }
 
-async function request<T>(url: string, endpoint: string, schema: z.ZodType<T>, options: { token?: string; body?: object; method?: 'DELETE' } = {}): Promise<T> {
+async function request<T>(url: string, endpoint: string, schema: z.ZodType<T>, options: { token?: string; body?: object; method?: 'DELETE' | 'PUT' } = {}): Promise<T> {
   const res = await fetch(`${url}${endpoint}`, {
     method: options.method ?? (options.body ? 'POST' : 'GET'),
     headers: {
@@ -65,7 +66,7 @@ function readWorkspace(cwd: string) {
 }
 
 export function initWorkspace(opts: {
-  cwd: string; name: string; hubUrl: string; repos: string[]; privacyMode?: PrivacyMode; workflowProfile?: WorkflowProfile;
+  cwd: string; name: string; hubUrl: string; repos: string[]; privacyMode?: PrivacyMode; workflowProfile?: WorkflowProfile; restricted?: boolean;
 }) {
   const config = WorkspaceConfigSchema.parse({ ...opts, schemaVersion: 1, workspaceId: randomUUID(), hubUrl: hubBase(opts.hubUrl) });
   const configPath = path.join(opts.cwd, WORKSPACE_CONFIG);
@@ -162,6 +163,23 @@ export async function listWorkspaceSubscriptions(input: string) {
   const { workspaceId } = await request(url, '/health', WorkspaceIdentity);
   const token = resolveToken({ projectId: url, workspaceId }, 'agent');
   return request(url, '/api/v1/workspace/subscriptions', z.array(ContractSubscriptionSchema), { token });
+}
+
+const AccessEntry = z.object({ member: z.string().trim().min(1), repo: RepoIdSchema, role: RepoAccessRoleSchema });
+
+export async function listWorkspaceAccess(input: string) {
+  const url = hubBase(input);
+  const { workspaceId } = await request(url, '/health', WorkspaceIdentity);
+  const token = resolveToken({ projectId: url, workspaceId }, 'admin');
+  return request(url, '/api/v1/workspace/access', z.array(AccessEntry), { token });
+}
+
+export async function setWorkspaceAccess(input: string, member: string, repo: string, role: RepoAccessRole | null) {
+  const url = hubBase(input);
+  const { workspaceId } = await request(url, '/health', WorkspaceIdentity);
+  const token = resolveToken({ projectId: url, workspaceId }, 'admin');
+  const schema = AccessEntry.extend({ role: RepoAccessRoleSchema.nullable(), reviewerKey: z.string().optional() });
+  return request(url, '/api/v1/workspace/access', schema, { token, body: schema.parse({ member, repo, role }), method: 'PUT' });
 }
 
 export async function setWorkspaceSubscription(input: string, item: ContractSubscription, remove = false) {
