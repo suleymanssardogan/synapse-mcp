@@ -23,7 +23,7 @@ describe('MCP Protocol & Stdio Hygiene Full Tests', () => {
     }
   });
 
-  it('exposes all 13 MCP tools and resources over real MCP JSON-RPC Client/Server transport', async () => {
+  it('exposes the MCP tools and resources over real MCP JSON-RPC Client/Server transport', async () => {
     const repo = makeTempDir();
     const storage = new SqliteStorage(':memory:');
     const token = 'proto-agent-token-999999';
@@ -68,6 +68,7 @@ describe('MCP Protocol & Stdio Hygiene Full Tests', () => {
         'query_impact',
         'release_wip',
         'resume_session',
+        'save_handoff_checkpoint',
         'send_agent_handoff',
         'share_lesson',
         'wait_for_file',
@@ -145,7 +146,7 @@ describe('MCP Protocol & Stdio Hygiene Full Tests', () => {
 
     try {
       const tools = await client.listTools();
-      expect(tools.tools.length).toBe(13);
+      expect(tools.tools.some((tool) => tool.name === 'save_handoff_checkpoint')).toBe(true);
 
       // Even when hub is offline, resume_session gracefully degrades without crashing
       const res = await client.callTool({

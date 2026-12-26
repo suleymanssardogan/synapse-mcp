@@ -43,11 +43,23 @@ it('identifies personal cross-repo handoffs and updates assignments with authori
     expect((await work(first.token, reassigned.json().version, { branch: 'feat/wrong' })).statusCode).toBe(403);
     const taken = (await work(second.token, reassigned.json().version, { branch: 'feat/checkout' })).json();
     expect(taken).toMatchObject({ status: 'in_progress', workBranch: 'feat/checkout', assignee: { id: second.member.id } });
-    expect((await work(second.token, reassigned.json().version, { checks: [true] })).statusCode).toBe(409);
-    const checked = (await work(second.token, taken.version, { checks: [true] })).json();
+    const save = (token: string, expectedVersion: number) => app.inject({ method: 'PUT',
+      url: `/repos/web/api/v1/handoffs/${task.id}/checkpoint`, headers: bearer(token), payload: { expectedVersion, checkpoint: {
+        decisions: ['Keep pagination cursor opaque'], files: ['src/checkout.ts'], tests: [{ name: 'npm test', result: 'failed' }], nextStep: 'Fix checkout fixture',
+      } },
+    });
+    expect((await save(first.token, taken.version)).statusCode).toBe(403);
+    const saved = (await save(second.token, taken.version)).json();
+    expect((await save(second.token, taken.version)).statusCode).toBe(409);
+    const incoming = await change(adminToken, saved.version, first.member.id);
+    expect(incoming.json().checkpoint).toMatchObject({ savedBy: 'Alex', branch: 'feat/checkout', nextStep: 'Fix checkout fixture',
+      files: ['src/checkout.ts'], tests: [{ name: 'npm test', result: 'failed' }] });
+    const resumed = (await work(first.token, incoming.json().version, { branch: 'feat/checkout' })).json();
+    expect((await work(first.token, reassigned.json().version, { checks: [true] })).statusCode).toBe(409);
+    const checked = (await work(first.token, resumed.version, { checks: [true] })).json();
     expect(checked.dodChecklist).toEqual([{ item: 'Run checkout tests', verified: true }]);
-    const completed = await app.inject({ method: 'PATCH', url: `/repos/web/api/v1/handoffs/${task.id}`, headers: bearer(second.token),
-      payload: { expectedVersion: checked.version, status: 'done', actorId: 'Alex' },
+    const completed = await app.inject({ method: 'PATCH', url: `/repos/web/api/v1/handoffs/${task.id}`, headers: bearer(first.token),
+      payload: { expectedVersion: checked.version, status: 'done', actorId: 'Sam' },
     });
     expect(completed.json().status).toBe('done');
   } finally {

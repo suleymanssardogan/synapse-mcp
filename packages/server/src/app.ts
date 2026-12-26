@@ -18,6 +18,7 @@ import {
   DecisionEnginePort,
   GraphNodeKindSchema,
   HandoffStatusSchema,
+  HandoffCheckpointSchema,
   HookObservationSchema,
   MIN_TOKEN_LENGTH,
   PrivacyGuard,
@@ -1008,6 +1009,17 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
     });
 
     // ---- Handoffs ----
+    if (workspace) api.put('/handoffs/:id/checkpoint', async (req: AuthedRequest) => {
+      const { id } = req.params as { id: string };
+      const { expectedVersion, checkpoint } = z.object({ expectedVersion: z.number().int().positive(), checkpoint: HandoffCheckpointSchema }).parse(req.body);
+      const record = storage.saveHandoffCheckpoint({ projectId, handoffId: id, expectedVersion, memberId: req.member?.id,
+        actorName: req.member?.name ?? 'admin', admin: req.actorRole === 'admin', checkpoint: {
+          ...checkpoint, nextStep: privacy.sanitizeText(checkpoint.nextStep), decisions: checkpoint.decisions.map((item) => privacy.sanitizeText(item)),
+          tests: checkpoint.tests.map((test) => ({ ...test, name: privacy.sanitizeText(test.name) })),
+        } });
+      events.emit('event', { type: 'handoff.updated', data: record });
+      return record;
+    });
     api.post('/handoffs', async (req: AuthedRequest, reply) => {
       const { toRepo, toMember, ...body } = bindIdentity(req, CreateHandoffBody.parse(req.body));
       const target = toRepo ?? projectId;

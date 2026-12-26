@@ -225,6 +225,14 @@ export const DodItemSchema = z.object({
 });
 export type DodItem = z.infer<typeof DodItemSchema>;
 
+export const HandoffCheckpointSchema = z.object({
+  decisions: z.array(z.string().trim().min(1).max(300)).max(8).default([]),
+  files: z.array(z.string().min(1).max(500)).max(40).default([]),
+  tests: z.array(z.object({ name: z.string().trim().min(1).max(180), result: z.enum(['passed', 'failed', 'skipped']) })).max(16).default([]),
+  nextStep: z.string().trim().min(1).max(600),
+});
+export type HandoffCheckpoint = z.infer<typeof HandoffCheckpointSchema>;
+
 export const AgentHandoffSchema = z.object({
   id: z.string().min(1),
   projectId: z.string().min(1),
@@ -239,6 +247,7 @@ export const AgentHandoffSchema = z.object({
   toAgentId: z.string().optional(),
   assignee: z.object({ id: z.string(), name: z.string() }).optional(),
   workBranch: z.string().optional(),
+  checkpoint: HandoffCheckpointSchema.extend({ savedBy: z.string(), savedAt: z.string(), branch: z.string().optional() }).optional(),
   title: z.string().min(1).max(200),
   summary: z.string().min(1).max(2000),
   snippet: z.string().max(4000).optional(),

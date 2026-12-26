@@ -15,6 +15,7 @@ import {
   GraphNodeKind,
   GraphScope,
   HandoffStatus,
+  HandoffCheckpoint,
   HookObservation,
   PendingApprovalItem,
   RecordedHookObservation,
@@ -333,6 +334,8 @@ export interface StoragePort extends GraphPort, TeamPort, InsightPort, WaitPort 
     member: Pick<TeamMember, 'id' | 'name'>;
     change: { branch: string } | { checks: boolean[] };
   }): AgentHandoff;
+  saveHandoffCheckpoint(input: { projectId: string; handoffId: string; expectedVersion: number;
+    memberId?: string; actorName: string; admin: boolean; checkpoint: HandoffCheckpoint }): AgentHandoff;
   listOpenHandoffs(projectId: string, limit?: number): AgentHandoff[];
   listPrHandoffs(sourceRepo: string, sourcePr: string): AgentHandoff[];
   updateHandoff(input: UpdateHandoffInput): AgentHandoff;

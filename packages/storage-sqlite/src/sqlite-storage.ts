@@ -1386,6 +1386,26 @@ export class SqliteStorage implements StoragePort {
     });
   }
 
+  saveHandoffCheckpoint(input: Parameters<StoragePort['saveHandoffCheckpoint']>[0]): AgentHandoff {
+    return this.withTransaction(() => {
+      const current = this.getHandoff(input.projectId, input.handoffId);
+      if (!current) throw new NotFoundError('handoff', input.handoffId);
+      if (!input.admin && (!input.memberId || current.assignee?.id !== input.memberId)) throw new ForbiddenError('Only the assignee or an admin can save the continuation card');
+      if (current.version !== input.expectedVersion) throw new ConcurrencyConflictError('handoff', current.id, input.expectedVersion);
+      if (current.status === 'done' || current.status === 'rejected') throw new VerificationGateError('Only active handoffs can be checkpointed');
+      const now = nowIso();
+      const checkpoint = { ...input.checkpoint, files: normalizeRepoPaths(input.checkpoint.files), savedBy: input.actorName,
+        savedAt: now, branch: current.workBranch };
+      const seq = this.appendAudit({ projectId: input.projectId, actorType: input.admin ? 'human' : 'agent', actorId: input.actorName,
+        action: 'handoff.checkpoint', targetKind: 'handoff', targetId: current.id,
+        payload: { branch: checkpoint.branch, files: checkpoint.files }, summary: `Saved the continuation card for "${current.title}"`,
+      });
+      this.db.prepare('UPDATE handoffs SET checkpoint_json = ?, version = ?, seq = ?, updated_at = ? WHERE project_id = ? AND id = ?')
+        .run(JSON.stringify(checkpoint), current.version + 1, seq, now, input.projectId, current.id);
+      return this.getHandoff(input.projectId, current.id)!;
+    });
+  }
+
   updateHandoff(input: UpdateHandoffInput): AgentHandoff {
     return this.withTransaction(() => {
       const current = this.getHandoff(input.projectId, input.handoffId);
@@ -2221,6 +2241,7 @@ export class SqliteStorage implements StoragePort {
       toAgentId: r.to_agent_id ? String(r.to_agent_id) : undefined,
       assignee: r.assignee_id ? { id: String(r.assignee_id), name: String(r.assignee_name) } : undefined,
       workBranch: r.work_branch ? String(r.work_branch) : undefined,
+      checkpoint: r.checkpoint_json ? JSON.parse(String(r.checkpoint_json)) as AgentHandoff['checkpoint'] : undefined,
       title: String(r.title),
       summary: String(r.summary),
       snippet: r.snippet ? String(r.snippet) : undefined,

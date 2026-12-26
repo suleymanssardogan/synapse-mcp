@@ -4,6 +4,7 @@ import {
   GraphNodeKindSchema,
   GraphScopeSchema,
   HandoffStatusSchema,
+  HandoffCheckpointSchema,
   VerbositySchema,
 } from '@synapse-mcp/core';
 import { BridgeService } from './bridge-service.js';
@@ -139,6 +140,16 @@ export function createSynapseMcpServer(bridge: BridgeService): McpServer {
       idempotencyKey: z.string().optional(),
     },
     async (args) => jsonResult(await bridge.sendAgentHandoff(args)),
+  );
+
+  server.tool(
+    'save_handoff_checkpoint',
+    'Save the continuation card for an assigned workspace handoff. Use get_context_detail(kind=handoff) from the destination repository to resume.',
+    {
+      handoffId: z.string().min(1), expectedVersion: z.number().int().positive(),
+      checkpoint: HandoffCheckpointSchema.extend({ files: HandoffCheckpointSchema.shape.files.unwrap().optional() }),
+    },
+    async ({ handoffId, expectedVersion, checkpoint }) => jsonResult(await bridge.saveHandoffCheckpoint(handoffId, expectedVersion, checkpoint)),
   );
 
   server.tool(
