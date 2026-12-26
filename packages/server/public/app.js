@@ -456,12 +456,22 @@ function openHandoff(item) {
     el('p', { class: 'soft' }, `${task.fromProjectId ? `${task.fromProjectId} → ` : ''}${item.repo} · ${task.assignee?.name ?? task.toAgentId ?? task.toRole}`),
     el('p', { class: 'soft' }, `${label(task.status.replaceAll('_', ' '))}${task.workBranch ? ` · ${task.workBranch}` : ''}`),
     el('p', {}, task.summary),
+    ...(task.checkpoint ? [continuationCard(task.checkpoint)] : []),
     ...(task.sourcePr ? [el('a', { href: task.sourcePr, rel: 'noreferrer', target: '_blank' }, 'Source pull request')] : []),
     ...(task.dodChecklist.length && !(task.status === 'in_progress' && canWorkOnHandoff(task)) ? [el('ul', {}, ...task.dodChecklist.map((check) => el('li', {},
       check.item, el('span', { class: 'badge' }, check.verified ? 'Done' : 'Open'))))] : []),
     ...(canWorkOnHandoff(task) ? [handoffWork(item, task, prefix)] : []),
     ...(me.role === 'admin' && !['done', 'rejected'].includes(task.status) ? [assigneeEditor(item, task, prefix)] : []),
   ]);
+}
+
+function continuationCard(card) {
+  const listSection = (title, rows) => rows.length ? [el('h3', {}, title), el('ul', {}, ...rows.map((row) => el('li', {}, row)))] : [];
+  return el('div', { class: 'card' }, el('h3', {}, 'Continuation card'),
+    el('p', { class: 'soft' }, `${card.savedBy}${card.branch ? ` · ${card.branch}` : ''} · ${new Date(card.savedAt).toLocaleString()}`),
+    el('p', {}, el('strong', {}, 'Next step'), ` · ${card.nextStep}`),
+    ...listSection('Decisions', card.decisions), ...listSection('Changed files', card.files),
+    ...listSection('Reported tests', card.tests.map((test) => `${test.name} · ${test.result}`)));
 }
 
 function canWorkOnHandoff(task) {

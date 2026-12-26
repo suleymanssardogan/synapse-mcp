@@ -43,6 +43,8 @@ export class ContextBudgeter {
           id: h.id,
           fromProjectId: h.fromProjectId,
           to: h.assignee?.name ?? h.toAgentId ?? h.toRole,
+          branch: h.workBranch ?? h.checkpoint?.branch,
+          hasCheckpoint: h.checkpoint ? true : undefined,
           title: h.title,
           status: h.status,
           version: h.version,

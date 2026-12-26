@@ -11,6 +11,7 @@ import {
   GraphNodeKind,
   GraphScope,
   HandoffStatus,
+  HandoffCheckpoint,
   PrivacyGuard,
   PrivacyMode,
   PromptSanitizer,
@@ -233,8 +234,8 @@ export class BridgeService {
         return PromptSanitizer.wrapUntrustedData(`local_${kind}_${id}`, localLesson, 6000);
       }
     }
-    const detail = await this.client.request<unknown>('GET', `/api/v1/context/${kind}/${id}`);
-    return PromptSanitizer.wrapUntrustedData(`team_${kind}_${id}`, detail, 6000);
+    const detail = await this.client.request<unknown>('GET', `/api/v1/context/${kind}/${encodeURIComponent(id)}`);
+    return PromptSanitizer.wrapUntrustedData(`team_${kind}_${id}`, detail, kind === 'handoff' ? 32_000 : 6000);
   }
 
   async claimWip(params: {
@@ -386,6 +387,15 @@ export class BridgeService {
       sessionId: state.sessionId,
       reason: params.reason,
     });
+  }
+
+  async saveHandoffCheckpoint(handoffId: string, expectedVersion: number, checkpoint: Omit<HandoffCheckpoint, 'files'> & { files?: string[] }) {
+    this.breaker.checkAndRecord(`${this.getSessionId()}:save_handoff_checkpoint`);
+    const files = checkpoint.files ?? readGitSnapshot(this.options.repoRoot).modifiedFiles.slice(0, 40);
+    const task = await this.client.request<AgentHandoff>('PUT', `/api/v1/handoffs/${encodeURIComponent(handoffId)}/checkpoint`, {
+      expectedVersion, checkpoint: { ...checkpoint, files: normalizeRepoPaths(files) },
+    });
+    return { handoffId: task.id, version: task.version, savedAt: task.checkpoint?.savedAt };
   }
 
   async shareLesson(params: {

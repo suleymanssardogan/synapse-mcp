@@ -193,6 +193,11 @@ Open a handoff and choose **Take handoff** with your working branch to start it.
 status, branch and checklist. The assignee can save checklist progress and complete the handoff under
 the destination repository's approval policy.
 
+Before switching agents, the assignee can call `save_handoff_checkpoint` with the handoff ID, its current
+version, decisions, changed paths, reported test results and the next step. The panel shows the card on
+the handoff. The incoming agent can open it with `get_context_detail` using `kind: "handoff"` in the
+destination checkout. Reassignment preserves the saved card and its branch.
+
 Sign in with a personal key to open **Notifications**. Each repo can show instant dashboard activity or a
 digest for the last completed day in the Hub's time zone. Directly assigned handoffs and active queue offers
 always appear as priority notifications. The preferences apply to the workspace dashboard.
