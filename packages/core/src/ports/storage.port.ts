@@ -17,6 +17,7 @@ import {
   HandoffStatus,
   HandoffCheckpoint,
   HookObservation,
+  LinkedPullRequest,
   PendingApprovalItem,
   RecordedHookObservation,
   SharedLesson,
@@ -336,6 +337,8 @@ export interface StoragePort extends GraphPort, TeamPort, InsightPort, WaitPort 
   }): AgentHandoff;
   saveHandoffCheckpoint(input: { projectId: string; handoffId: string; expectedVersion: number;
     memberId?: string; actorName: string; admin: boolean; checkpoint: HandoffCheckpoint }): AgentHandoff;
+  setHandoffPullRequest(projectId: string, handoffId: string, expectedVersion: number, pullRequest: LinkedPullRequest): AgentHandoff;
+  listTrackedHandoffPullRequests(projectId: string): AgentHandoff[];
   listOpenHandoffs(projectId: string, limit?: number): AgentHandoff[];
   listPrHandoffs(sourceRepo: string, sourcePr: string): AgentHandoff[];
   updateHandoff(input: UpdateHandoffInput): AgentHandoff;

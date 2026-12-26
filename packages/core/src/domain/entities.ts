@@ -72,6 +72,16 @@ export type RepoAccessRole = z.infer<typeof RepoAccessRoleSchema>;
 export const PullRequestUrlSchema = z.string().trim()
   .regex(/^https:\/\/github\.com\/[a-z0-9][a-z0-9-]*\/(?!\.{1,2}\/)[\w.-]+\/pull\/[1-9]\d*$/i, 'Expected a GitHub pull request URL')
   .transform((url) => url.toLowerCase());
+export const GitHubRepoSchema = z.string().trim().regex(/^[a-z0-9][a-z0-9-]*\/(?!\.{1,2}$)[\w.-]+$/i).transform((repo) => repo.toLowerCase());
+export const LinkedPullRequestSchema = z.object({
+  url: PullRequestUrlSchema,
+  state: z.enum(['open', 'closed', 'merged']),
+  headBranch: z.string().min(1),
+  headRepo: GitHubRepoSchema.optional(),
+  checkedAt: z.iso.datetime(),
+  mergedAt: z.iso.datetime().optional(),
+});
+export type LinkedPullRequest = z.infer<typeof LinkedPullRequestSchema>;
 export const WorkspacePrStatusSchema = z.object({
   claims: z.array(z.object({ file: z.string(), member: z.string(), branch: z.string() })),
   approvals: z.array(z.string()),
@@ -250,6 +260,7 @@ export const AgentHandoffSchema = z.object({
   assignee: z.object({ id: z.string(), name: z.string() }).optional(),
   workBranch: z.string().optional(),
   checkpoint: HandoffCheckpointSchema.extend({ savedBy: z.string(), savedAt: z.string(), branch: z.string().optional() }).optional(),
+  workPullRequest: LinkedPullRequestSchema.optional(),
   title: z.string().min(1).max(200),
   summary: z.string().min(1).max(2000),
   snippet: z.string().max(4000).optional(),

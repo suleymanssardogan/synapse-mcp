@@ -171,7 +171,7 @@ async function refreshInbox() {
     const groups = [];
     const handoffs = mine ? inbox.handoffs.filter((handoff) => handoff.assignedToMe) : inbox.handoffs;
     if (handoffs.length) groups.push(group('Handoffs', handoffs.map((h) => item(h.title,
-      `${h.fromRepo ? `${h.fromRepo} → ` : ''}${h.repo} · ${h.to}`, () => openHandoff(h)))));
+      `${h.fromRepo ? `${h.fromRepo} → ` : ''}${h.repo} · ${h.to}${h.pullRequestState ? ` · PR ${h.pullRequestState}` : ''}`, () => openHandoff(h)))));
     if (!mine && inbox.approvals.length) groups.push(group('Pending approvals', inbox.approvals.map((a) => item(a.title,
       `${a.repo} · ${a.kind}`, async () => {
         await chooseRepo(a.repo);
@@ -461,11 +461,41 @@ function openHandoff(item) {
     el('p', {}, task.summary),
     ...(task.checkpoint ? [continuationCard(task.checkpoint)] : []),
     ...(task.sourcePr ? [el('a', { href: task.sourcePr, rel: 'noreferrer', target: '_blank' }, 'Source pull request')] : []),
+    ...handoffGitLinks(item, task, prefix),
     ...(task.dodChecklist.length && !(task.status === 'in_progress' && canWorkOnHandoff(task)) ? [el('ul', {}, ...task.dodChecklist.map((check) => el('li', {},
       check.item, el('span', { class: 'badge' }, check.verified ? 'Done' : 'Open'))))] : []),
     ...(canWorkOnHandoff(task) ? [handoffWork(item, task, prefix)] : []),
     ...(me.role === 'admin' && !['done', 'rejected'].includes(task.status) ? [assigneeEditor(item, task, prefix)] : []),
   ]);
+}
+
+function handoffGitLinks(item, task, prefix) {
+  const pull = task.workPullRequest;
+  const branch = pull?.headBranch ?? task.workBranch ?? task.checkpoint?.branch;
+  const repo = pull ? pull.headRepo : task.githubRepo;
+  const nodes = [];
+  const link = (href, text) => el('a', { href, rel: 'noreferrer', target: '_blank' }, text);
+  if (repo && branch) nodes.push(el('p', {}, link(`https://github.com/${repo}/tree/${encodeURIComponent(branch)}`, `Git branch · ${branch}`)));
+  if (pull) {
+    nodes.push(el('p', {}, link(pull.url, `Working pull request · ${label(pull.state)}`)));
+    const remaining = task.dodChecklist.filter((item) => !item.verified);
+    if (remaining.length) nodes.push(el('p', { class: 'soft' }, `Outstanding checks · ${remaining.map((item) => item.item).join(', ')}`));
+  }
+  if (!task.githubRepo || !branch || task.canWorkHere === false || (me.role !== 'admin' && (!me.personal || task.assignee?.id !== me.memberId))) return nodes;
+  const field = el('input', { type: 'url', 'aria-label': 'Working pull request URL', placeholder: 'GitHub pull request URL', value: pull?.url ?? '' });
+  const status = el('p', { class: 'error', role: 'status' });
+  const button = el('button', { class: 'chip', onclick: async () => {
+    if (!field.value.trim() || !field.checkValidity()) { field.focus(); return; }
+    button.disabled = true;
+    try {
+      await request(prefix, `/handoffs/${encodeURIComponent(task.id)}/pull-request`, {
+        method: 'PUT', body: JSON.stringify({ expectedVersion: task.version, url: field.value.trim() }),
+      });
+      if (button.isConnected && $('sheet').open) await openHandoff(item);
+      await refreshInbox();
+    } catch (err) { status.textContent = err.message; button.disabled = false; }
+  } }, pull ? 'Refresh or change PR' : 'Link pull request');
+  return [...nodes, el('div', {}, field, button, status)];
 }
 
 function continuationCard(card) {
@@ -478,7 +508,7 @@ function continuationCard(card) {
 }
 
 function canWorkOnHandoff(task) {
-  return me.personal && ((task.status === 'open' && !task.assignee && !task.toAgentId) ||
+  return me.personal && task.canWorkHere !== false && ((task.status === 'open' && !task.assignee && !task.toAgentId) ||
     (['open', 'in_progress'].includes(task.status) && task.assignee?.id === me.memberId));
 }
 
@@ -592,7 +622,7 @@ function renderBoard() {
     const items = all.filter((h) => h.status === status);
     return el('div', { class: 'col' }, el('h2', {}, `${title} · ${items.length}`),
       ...(items.length ? items.map((h) => el('article', {},
-        el('b', {}, h.title),
+        selectedRepo ? el('button', { class: 'chip', onclick: () => openHandoff({ repo: selectedRepo, id: h.id, title: h.title }) }, h.title) : el('b', {}, h.title),
         el('div', { class: 'soft' }, `${label(h.fromMemberId)}${h.fromProjectId ? ` from ${h.fromProjectId}` : ''} to ${h.assignee?.name ?? h.toRole}`),
         el('p', {}, h.summary),
         h.dodChecklist.length ? el('small', { class: 'soft' }, `${h.dodChecklist.filter((d) => d.verified).length} of ${h.dodChecklist.length} checks done`) : null)) : [empty('Empty')]));

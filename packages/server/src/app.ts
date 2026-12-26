@@ -7,6 +7,7 @@ import { registerDashboard } from './dashboard.js';
 import { buildOverview, findFileConflicts } from './overview.js';
 import { buildWorkspaceInbox } from './inbox.js';
 import { buildWorkspaceNotices, noticePreferenceKey } from './workspace-notices.js';
+import { githubRepoFromPr, githubRepoKey, readGitHubPullRequest, startPullRequestPolling } from './handoff-github.js';
 import { buildSummary, dueSummary } from './summary.js';
 import { Notify, describeFreed } from './notify.js';
 import {
@@ -17,6 +18,7 @@ import {
   CascadeDecisionEngine,
   DecisionEnginePort,
   GraphNodeKindSchema,
+  GitHubRepoSchema,
   HandoffStatusSchema,
   HandoffCheckpointSchema,
   HookObservationSchema,
@@ -419,6 +421,9 @@ export interface WorkspaceServerOptions extends Omit<HubServerOptions, 'projectI
   name: string;
   repos: string[];
   restricted?: boolean;
+  githubToken?: string;
+  githubFetch?: typeof fetch;
+  githubPollMs?: number;
 }
 
 interface WorkspaceRoutes {
@@ -428,6 +433,8 @@ interface WorkspaceRoutes {
   restricted: boolean;
   access: (repo: string, req: Pick<AuthedRequest, 'actorRole' | 'member' | 'reviewRepo'>) => RepoAccessRole | undefined;
   authenticate: (req: AuthedRequest, reply: FastifyReply) => Promise<unknown>;
+  githubRepo: (repo: string) => string | undefined;
+  readPullRequest: typeof readGitHubPullRequest;
 }
 
 const repoGrantKey = (memberId: string, repo: string) => `repo-access:${memberId}:${repo}`;
@@ -462,6 +469,8 @@ export function createWorkspaceServer(options: WorkspaceServerOptions): FastifyI
   }
   const workspace: WorkspaceRoutes = {
     id, membershipScope, restricted: Boolean(options.restricted), authenticate, eventsByRepo: new Map(repos.map((repo) => [repo, new EventEmitter()])),
+    githubRepo: (repo) => storage.getHubState(membershipScope, githubRepoKey(repo)),
+    readPullRequest: (url) => readGitHubPullRequest(url, options.githubToken, options.githubFetch),
     access: (repo, req) => {
       if (!repos.includes(repo)) return;
       if (req.actorRole === 'admin') return 'maintainer';
@@ -533,6 +542,12 @@ export function createWorkspaceServer(options: WorkspaceServerOptions): FastifyI
     for (const stream of workspace.eventsByRepo.values()) stream.emit('event', { type: 'access.changed', data: { id: member.id } });
     return { ...body, reviewerKey };
   });
+  app.put('/api/v1/workspace/github-repo', { preHandler: [authenticate, requireAdmin] }, async (req, reply) => {
+    const body = z.object({ repo: RepoIdSchema, githubRepo: GitHubRepoSchema }).parse(req.body);
+    if (!repos.includes(body.repo)) return reply.code(404).send({ error: 'NOT_FOUND', message: 'Repository not found' });
+    storage.setHubState(membershipScope, githubRepoKey(body.repo), body.githubRepo);
+    return body;
+  });
   app.post('/api/v1/workspace/subscriptions', { preHandler: [authenticate, requireAdmin] }, async (req, reply) => {
     const item = ContractSubscriptionSchema.parse(req.body);
     if (item.sourceRepo === item.targetRepo || !repos.includes(item.sourceRepo) || !repos.includes(item.targetRepo)) {
@@ -560,6 +575,8 @@ export function createWorkspaceServer(options: WorkspaceServerOptions): FastifyI
       ...options, projectId, notify: notify && ((message) => notify(`[${projectId}] ${message}`)),
     }, workspace), { prefix: `/repos/${projectId}` });
   }
+  startPullRequestPolling({ app, storage, repos, interval: options.githubPollMs ?? 180_000, configuredRepo: workspace.githubRepo,
+    read: workspace.readPullRequest, publish: (task) => workspace.eventsByRepo.get(task.projectId)?.emit('event', { type: 'handoff.updated', data: task }) });
   return app;
 }
 
@@ -922,12 +939,16 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
       return storage.queryContext(projectId, query, limit);
     });
 
-    api.get('/context/:kind/:id', async (req, reply) => {
+    api.get('/context/:kind/:id', async (req: AuthedRequest, reply) => {
       const { kind, id } = req.params as { kind: string; id: string };
       let item: unknown;
       if (kind === 'decision') item = storage.getDecision(projectId, id);
       else if (kind === 'contract') item = storage.getContract(projectId, id);
-      else if (kind === 'handoff') item = storage.getHandoff(projectId, id);
+      else if (kind === 'handoff') {
+        const task = storage.getHandoff(projectId, id);
+        if (task) item = { ...task, githubRepo: workspace?.githubRepo(projectId),
+          canWorkHere: workspace ? req.repoRole !== 'guest' && !req.reviewRepo : undefined };
+      }
       else if (kind === 'lesson') item = storage.getLesson(projectId, id);
       else return reply.status(400).send({ error: 'INVALID_KIND', message: `Unsupported kind "${kind}"` });
 
@@ -1088,6 +1109,27 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
     });
 
     // ---- Handoffs ----
+    if (workspace) api.put('/handoffs/:id/pull-request', async (req: AuthedRequest, reply) => {
+      const { id } = req.params as { id: string };
+      const body = z.object({ url: PullRequestUrlSchema, expectedVersion: z.number().int().positive() }).parse(req.body);
+      const task = storage.getHandoff(projectId, id);
+      if (!task) return reply.code(404).send({ error: 'NOT_FOUND', message: 'Handoff not found' });
+      if (req.actorRole !== 'admin' && (!req.member || task.assignee?.id !== req.member.id)) return forbidden(reply, 'Only the assignee or an admin can link a pull request');
+      if (body.expectedVersion !== task.version) return reply.code(409).send({ error: 'CONCURRENCY_CONFLICT', message: 'Handoff changed' });
+      const repo = githubRepoFromPr(body.url);
+      if (workspace.githubRepo(projectId) !== repo) return reply.code(400).send({ error: 'VALIDATION_ERROR', message: 'The pull request must belong to this repository’s configured GitHub repo' });
+      const branch = task.workBranch ?? task.checkpoint?.branch;
+      if (!branch) return reply.code(400).send({ error: 'VALIDATION_ERROR', message: 'Record the working branch before linking a pull request' });
+      const pullRequest = await workspace.readPullRequest(body.url);
+      if (req.member && (!storage.listMembers(membershipScope).some((member) => member.id === req.member?.id) ||
+        !['member', 'maintainer'].includes(workspace.access(projectId, req) ?? ''))) return forbidden(reply, 'Repository write access is required');
+      if (workspace.githubRepo(projectId) !== repo || pullRequest.headBranch !== branch) {
+        return reply.code(400).send({ error: 'VALIDATION_ERROR', message: 'The GitHub pull request must match the current repository and working branch' });
+      }
+      const updated = storage.setHandoffPullRequest(projectId, id, body.expectedVersion, pullRequest);
+      events.emit('event', { type: 'handoff.updated', data: updated });
+      return updated;
+    });
     if (workspace) api.put('/handoffs/:id/checkpoint', async (req: AuthedRequest) => {
       const { id } = req.params as { id: string };
       const { expectedVersion, checkpoint } = z.object({ expectedVersion: z.number().int().positive(), checkpoint: HandoffCheckpointSchema }).parse(req.body);

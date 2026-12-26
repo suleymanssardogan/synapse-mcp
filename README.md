@@ -209,6 +209,12 @@ breaking contracts in that repo. Review with that key in the dashboard. Use role
 `synapse workspace access <url>` to list grants. Contract subscriptions deliberately share a follow-up task
 with the destination repo. Access to the source contract still follows the source repo's grants.
 
+Map a workspace repository with `synapse workspace github-repo <url> <repo> <owner/repo>`. The handoff card
+links to its working branch and lets an assignee or admin link a PR from the mapped repository. The Hub
+checks that its head branch matches the handoff and periodically refreshes the PR state. For a private
+repository, set `SYNAPSE_GITHUB_TOKEN` on the workspace host with read access to its pull requests. A merge
+appears on the card, with any outstanding checklist items still visible.
+
 Sign in with a personal key to open **Notifications**. Each repo can show instant dashboard activity or a
 digest for the last completed day in the Hub's time zone. Directly assigned handoffs and active queue offers
 always appear as priority notifications. The preferences apply to the workspace dashboard.
