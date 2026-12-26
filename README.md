@@ -201,6 +201,14 @@ destination checkout. Reassignment preserves the saved card and its branch.
 See the [five-person workspace pilot](docs/WORKSPACE_PILOT.md) for the two fixture scenarios, the scripted
 control, and reporting for native-client observations.
 
+For an invite-only repo roster, initialize with `synapse workspace init ... --restricted`. To enable it on an
+existing workspace, set `"restricted": true` in its manifest and restart the Hub. In this mode, use individual
+workspace keys and grant each member access with `synapse workspace grant <url> <member> <repo> <role>`.
+`guest` can read, `member` can contribute, and `maintainer` also receives a separate human review key for
+breaking contracts in that repo. Review with that key in the dashboard. Use role `none` to revoke a grant and
+`synapse workspace access <url>` to list grants. Contract subscriptions deliberately share a follow-up task
+with the destination repo. Access to the source contract still follows the source repo's grants.
+
 Sign in with a personal key to open **Notifications**. Each repo can show instant dashboard activity or a
 digest for the last completed day in the Hub's time zone. Directly assigned handoffs and active queue offers
 always appear as priority notifications. The preferences apply to the workspace dashboard.

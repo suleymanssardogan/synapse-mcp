@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { Command } from 'commander';
-import { PrivacyMode, WorkflowProfile } from '@synapse-mcp/core';
+import { PrivacyMode, RepoAccessRoleSchema, WorkflowProfile } from '@synapse-mcp/core';
 import { IdeAdapter } from './adapters.js';
 import {
   runApproval,
@@ -21,7 +21,7 @@ import { installPrComment } from './pr-comment.js';
 import { TOOLS, SetupResult, parseTools, setupTools } from './tools.js';
 import { askForFile, collectFreed } from './wait.js';
 import { syncOnce } from './watch.js';
-import { addWorkspaceRepo, backupWorkspace, connectWorkspaceRepo, initWorkspace, inviteToWorkspace, joinWorkspace, listWorkspaceRepos, listWorkspaceSubscriptions, setWorkspaceSubscription, startWorkspace } from './workspace.js';
+import { addWorkspaceRepo, backupWorkspace, connectWorkspaceRepo, initWorkspace, inviteToWorkspace, joinWorkspace, listWorkspaceAccess, listWorkspaceRepos, listWorkspaceSubscriptions, setWorkspaceAccess, setWorkspaceSubscription, startWorkspace } from './workspace.js';
 import { workspacePrStatus } from './workspace-pr-status.js';
 
 function reportSetup(tools: readonly HookTool[], result: SetupResult): void {
@@ -95,10 +95,12 @@ workspace.command('init <name>')
   .option('--hub-url <url>', 'Workspace URL for teammates', 'http://127.0.0.1:4747')
   .option('--privacy <mode>', 'metadata-only or full-context', 'metadata-only')
   .option('--profile <profile>', 'strict-agile, balanced or flow', 'balanced')
+  .option('--restricted', 'Require a personal key and an explicit grant per repository')
   .action((name, opts) => {
     const result = initWorkspace({
       cwd: process.cwd(), name, hubUrl: opts.hubUrl, repos: String(opts.repos).split(',').map((repo) => repo.trim()),
       privacyMode: opts.privacy, workflowProfile: opts.profile,
+      restricted: opts.restricted,
     });
     console.log(`Created ${result.configPath}\nWorkspace keys stored at ${result.credentialsFile}`);
   });
@@ -157,6 +159,18 @@ workspace.command('subscriptions <url>')
   .action(async (url) => {
     const items = await listWorkspaceSubscriptions(url);
     for (const item of items) console.log(`${item.sourceRepo}\t${item.contractName}\t${item.targetRepo}\t${item.toRole}`);
+  });
+workspace.command('grant <url> <member> <repo> <role>')
+  .description('Set guest, member or maintainer access, or use none to revoke')
+  .action(async (url, member, repo, role) => {
+    const result = await setWorkspaceAccess(url, member, repo, role === 'none' ? null : RepoAccessRoleSchema.parse(role));
+    console.log(result.role ? `${result.member} has ${result.role} access to ${result.repo}.` : 'Repository access revoked.');
+    if (result.reviewerKey) console.log(`Share this repo reviewer key privately with ${result.member}. Use it in the dashboard.\n${result.reviewerKey}`);
+  });
+workspace.command('access <url>')
+  .description('List explicit repository grants (admin)')
+  .action(async (url) => {
+    for (const row of await listWorkspaceAccess(url)) console.log(`${row.member}\t${row.repo}\t${row.role}`);
   });
 workspace.command('pr-status <url>')
   .description('Preview the workspace status for a GitHub pull request')

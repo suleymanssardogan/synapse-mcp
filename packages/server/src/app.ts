@@ -1,5 +1,5 @@
 import Fastify, { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { z } from 'zod';
@@ -30,6 +30,8 @@ import {
   WorkflowProfile,
   WorkflowProfileSchema,
   RepoIdSchema,
+  RepoAccessRole,
+  RepoAccessRoleSchema,
   WorkspaceIdSchema,
   WorkspacePrStatus,
   WorkspaceReposSchema,
@@ -297,6 +299,8 @@ interface AuthedRequest extends FastifyRequest {
   actorRole?: ActorRole;
   /** Set when the caller used a personal member key: identity comes from the key, not the body. */
   member?: TeamMember;
+  repoRole?: RepoAccessRole;
+  reviewRepo?: string;
 }
 
 const InviteBody = z.object({
@@ -341,7 +345,7 @@ function createServer(options: Pick<HubServerOptions, 'adminToken' | 'agentToken
   return app;
 }
 
-function authorize(options: Pick<HubServerOptions, 'storage' | 'adminToken' | 'agentToken'>, membershipScope: string) {
+function authorize(options: Pick<HubServerOptions, 'storage' | 'adminToken' | 'agentToken'>, membershipScope: string, restricted = false) {
   return async (req: AuthedRequest, reply: FastifyReply) => {
     const header = req.headers.authorization;
     if (header?.startsWith('Bearer ')) {
@@ -350,7 +354,7 @@ function authorize(options: Pick<HubServerOptions, 'storage' | 'adminToken' | 'a
         req.actorRole = 'admin';
         return;
       }
-      if (safeEqual(candidate, options.agentToken)) {
+      if (!restricted && safeEqual(candidate, options.agentToken)) {
         req.actorRole = 'agent';
         return;
       }
@@ -391,8 +395,8 @@ function streamEvents(req: AuthedRequest, reply: FastifyReply, streams: EventEmi
   reply.raw.write(`event: connected\ndata: ${JSON.stringify(connected)}\n\n`);
   const onEvent = (event: { type: string; data: unknown }) => {
     if (reply.raw.writableEnded) return;
-    if (event.type === 'member.revoked' && req.member?.id === (event.data as { id: string }).id) {
-      reply.raw.end();
+    if (event.type === 'member.revoked' || event.type === 'access.changed') {
+      if (req.member?.id === (event.data as { id: string }).id) reply.raw.end();
       return;
     }
     reply.raw.write(details ? `event: ${event.type}\ndata: ${JSON.stringify(event.data)}\n\n` : 'event: changed\ndata: {}\n\n');
@@ -414,13 +418,21 @@ export interface WorkspaceServerOptions extends Omit<HubServerOptions, 'projectI
   workspaceId: string;
   name: string;
   repos: string[];
+  restricted?: boolean;
 }
 
 interface WorkspaceRoutes {
   id: string;
   membershipScope: string;
   eventsByRepo: ReadonlyMap<string, EventEmitter>;
+  restricted: boolean;
+  access: (repo: string, req: Pick<AuthedRequest, 'actorRole' | 'member' | 'reviewRepo'>) => RepoAccessRole | undefined;
+  authenticate: (req: AuthedRequest, reply: FastifyReply) => Promise<unknown>;
 }
+
+const repoGrantKey = (memberId: string, repo: string) => `repo-access:${memberId}:${repo}`;
+const reviewerHashKey = (memberId: string, repo: string) => `repo-review:${memberId}:${repo}`;
+const reviewHash = (key: string) => createHash('sha256').update(key).digest('hex');
 
 export function createWorkspaceServer(options: WorkspaceServerOptions): FastifyInstance {
   const app = createServer(options);
@@ -428,18 +440,47 @@ export function createWorkspaceServer(options: WorkspaceServerOptions): FastifyI
   const repos = WorkspaceReposSchema.parse(options.repos);
   const { storage } = options;
   storage.bindWorkspace(id);
+  const membershipScope = `workspace:${id}`;
+  const authenticateMember = authorize(options, membershipScope, Boolean(options.restricted));
+  async function authenticate(req: AuthedRequest, reply: FastifyReply) {
+    const key = req.headers.authorization?.slice('Bearer '.length) ?? '';
+    if (!req.headers.authorization?.startsWith('Bearer syn_rev_')) return authenticateMember(req, reply);
+    const match = /^syn_rev_(mbr_[\w-]+)\.([a-f0-9]{48})$/.exec(key);
+    const member = match && storage.listMembers(membershipScope).find((item) => item.id === match[1]);
+    if (member) {
+      const hash = reviewHash(key);
+      const repo = repos.find((name) => storage.getHubState(membershipScope, repoGrantKey(member.id, name)) === 'maintainer' &&
+        safeEqual(storage.getHubState(membershipScope, reviewerHashKey(member.id, name)) ?? '', hash));
+      if (repo) {
+        req.member = member;
+        req.actorRole = 'agent';
+        req.reviewRepo = repo;
+        return;
+      }
+    }
+    return reply.code(401).send({ error: 'UNAUTHORIZED', message: 'Invalid reviewer key' });
+  }
   const workspace: WorkspaceRoutes = {
-    id, membershipScope: `workspace:${id}`, eventsByRepo: new Map(repos.map((repo) => [repo, new EventEmitter()])),
+    id, membershipScope, restricted: Boolean(options.restricted), authenticate, eventsByRepo: new Map(repos.map((repo) => [repo, new EventEmitter()])),
+    access: (repo, req) => {
+      if (!repos.includes(repo)) return;
+      if (req.actorRole === 'admin') return 'maintainer';
+      if (req.reviewRepo) return req.reviewRepo === repo ? 'maintainer' : undefined;
+      if (!options.restricted) return 'member';
+      if (!req.member) return;
+      const grant = RepoAccessRoleSchema.safeParse(storage.getHubState(membershipScope, repoGrantKey(req.member.id, repo)));
+      return grant.success ? grant.data : undefined;
+    },
   };
-  const authenticate = authorize(options, workspace.membershipScope);
+  const visibleRepos = (req: AuthedRequest) => repos.filter((repo) => workspace.access(repo, req));
 
   registerDashboard(app);
   registerPackage(app, options.teamPackage);
   app.get('/health', async () => ({ status: 'ok', workspaceId: id, wipReservation: true }));
-  app.get('/api/v1/workspace', { preHandler: authenticate }, async () => ({
+  app.get('/api/v1/workspace', { preHandler: authenticate }, async (req: AuthedRequest) => ({
     workspaceId: id,
     name: options.name,
-    repos: repos.map((repo) => {
+    repos: visibleRepos(req).map((repo) => {
       const activeWips = storage.listActiveWips(repo);
       return {
         id: repo,
@@ -450,30 +491,48 @@ export function createWorkspaceServer(options: WorkspaceServerOptions): FastifyI
     }),
   }));
   app.get('/api/v1/workspace/inbox', { preHandler: authenticate }, async (req: AuthedRequest) =>
-    buildWorkspaceInbox(storage, repos, req.member));
+    buildWorkspaceInbox(storage, visibleRepos(req), req.reviewRepo ? undefined : req.member));
   app.get('/api/v1/workspace/events', { preHandler: authenticate }, async (req: AuthedRequest, reply) =>
-    streamEvents(req, reply, [...workspace.eventsByRepo.values()], { workspaceId: id }, false));
+    streamEvents(req, reply, visibleRepos(req).map((repo) => workspace.eventsByRepo.get(repo)!), { workspaceId: id }, false));
   app.get('/api/v1/workspace/notifications', { preHandler: authenticate }, async (req: AuthedRequest, reply) => {
     if (!req.member) return forbidden(reply, 'Use your personal workspace key to see notifications');
-    return buildWorkspaceNotices(storage, repos, workspace.membershipScope, req.member);
+    return buildWorkspaceNotices(storage, visibleRepos(req), workspace.membershipScope, req.member);
   });
   app.put('/api/v1/workspace/notification-preferences', { preHandler: authenticate }, async (req: AuthedRequest, reply) => {
-    if (!req.member) return forbidden(reply, 'Use your personal workspace key to change preferences');
+    if (!req.member || req.reviewRepo) return forbidden(reply, 'Use your personal workspace key to change preferences');
     const body = z.object({ repo: RepoIdSchema, mode: z.enum(['instant', 'daily']) }).parse(req.body);
-    if (!repos.includes(body.repo)) return reply.code(404).send({ error: 'NOT_FOUND', message: 'Repository is not in this workspace' });
+    if (!workspace.access(body.repo, req)) return reply.code(404).send({ error: 'NOT_FOUND', message: 'Repository is not available' });
     storage.setHubState(workspace.membershipScope, noticePreferenceKey(req.member.id, body.repo), body.mode);
     return body;
   });
-  app.get('/api/v1/workspace/clients', { preHandler: authenticate }, async () => {
-    const members = storage.listMembers(workspace.membershipScope);
+  app.get('/api/v1/workspace/clients', { preHandler: authenticate }, async (req: AuthedRequest) => {
+    const visible = visibleRepos(req);
+    const members = storage.listMembers(workspace.membershipScope).filter((member) =>
+      req.actorRole === 'admin' || visible.some((repo) => workspace.access(repo, { member })));
     const membersById = new Set(members.map((member) => member.id));
-    const clients = repos.flatMap((repo) => storage.listHookObservations(repo).flatMap(({ memberKey, ...sample }) =>
-      membersById.has(memberKey) || memberKey.startsWith('shared:') ? [{ repo, ...sample }] : [],
+    const clients = visible.flatMap((repo) => storage.listHookObservations(repo).flatMap(({ memberKey, ...sample }) =>
+      membersById.has(memberKey) || (!workspace.restricted && memberKey.startsWith('shared:')) ? [{ repo, ...sample }] : [],
     )).sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt));
     return { members: members.map((member) => member.name), clients };
   });
-  app.get('/api/v1/workspace/subscriptions', { preHandler: authenticate }, async () =>
-    storage.listContractSubscriptions().filter((item) => repos.includes(item.sourceRepo) && repos.includes(item.targetRepo)));
+  app.get('/api/v1/workspace/subscriptions', { preHandler: authenticate }, async (req: AuthedRequest) =>
+    storage.listContractSubscriptions().filter((item) => workspace.access(item.sourceRepo, req) && workspace.access(item.targetRepo, req)));
+  app.get('/api/v1/workspace/access', { preHandler: [authenticate, requireAdmin] }, async () => {
+    return storage.listMembers(membershipScope).flatMap((member) => repos.flatMap((repo) => {
+      const role = RepoAccessRoleSchema.safeParse(storage.getHubState(membershipScope, repoGrantKey(member.id, repo)));
+      return role.success ? [{ member: member.name, repo, role: role.data }] : [];
+    }));
+  });
+  app.put('/api/v1/workspace/access', { preHandler: [authenticate, requireAdmin] }, async (req, reply) => {
+    const body = z.object({ member: z.string().trim().min(1), repo: RepoIdSchema, role: RepoAccessRoleSchema.nullable() }).parse(req.body);
+    const member = storage.listMembers(membershipScope).find((item) => item.name === body.member);
+    if (!member || !repos.includes(body.repo)) return reply.code(404).send({ error: 'NOT_FOUND', message: 'Member or repository not found' });
+    storage.setHubState(membershipScope, repoGrantKey(member.id, body.repo), body.role ?? '');
+    const reviewerKey = body.role === 'maintainer' ? `syn_rev_${member.id}.${randomBytes(24).toString('hex')}` : undefined;
+    storage.setHubState(membershipScope, reviewerHashKey(member.id, body.repo), reviewerKey ? reviewHash(reviewerKey) : '');
+    for (const stream of workspace.eventsByRepo.values()) stream.emit('event', { type: 'access.changed', data: { id: member.id } });
+    return { ...body, reviewerKey };
+  });
   app.post('/api/v1/workspace/subscriptions', { preHandler: [authenticate, requireAdmin] }, async (req, reply) => {
     const item = ContractSubscriptionSchema.parse(req.body);
     if (item.sourceRepo === item.targetRepo || !repos.includes(item.sourceRepo) || !repos.includes(item.targetRepo)) {
@@ -624,7 +683,19 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
   app.get('/.well-known/agent-card.json', async (req) => buildAgentCard(req));
   app.get('/.well-known/agent.json', async (req) => buildAgentCard(req));
 
-  const authenticate = authorize(options, membershipScope);
+  const authenticateMember = workspace?.authenticate ?? authorize(options, membershipScope);
+  const authenticate = async (req: AuthedRequest, reply: FastifyReply) => {
+    await authenticateMember(req, reply);
+    if (reply.sent || !workspace) return;
+    req.repoRole = workspace.access(projectId, req);
+    if (!req.repoRole) return forbidden(reply, 'Repository access is required');
+    if (req.reviewRepo && !['GET', 'HEAD'].includes(req.method) && !req.url.split('?')[0]?.match(/\/api\/v1\/approvals\/[^/]+\/decide$/)) {
+      return forbidden(reply, 'Use a member key for repository writes');
+    }
+    if (req.repoRole === 'guest' && req.method !== 'GET' && req.method !== 'HEAD') {
+      return forbidden(reply, 'Guest access is read-only');
+    }
+  };
 
   // Public: the one-time invite code is the credential.
   if (!workspace) app.post('/api/v1/join', async (req) => {
@@ -734,12 +805,20 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
       projectId,
       workspaceId: workspace?.id,
       role: req.actorRole,
-      personal: workspace ? Boolean(req.member) : undefined,
+      personal: workspace ? Boolean(req.member && !req.reviewRepo) : undefined,
       memberId: workspace ? req.member?.id : undefined,
+      repoRole: req.repoRole,
+      canReviewContracts: workspace ? Boolean(req.reviewRepo) : undefined,
       name: req.member?.name ?? (req.actorRole === 'admin' ? 'admin' : 'shared agent'),
     }));
 
-    api.get('/overview', async () => buildOverview(storage, projectId, workflowProfile, membershipScope));
+    api.get('/overview', async (req: AuthedRequest) => {
+      const overview = buildOverview(storage, projectId, workflowProfile, membershipScope);
+      if (workspace?.restricted && req.actorRole !== 'admin') {
+        overview.members = overview.members.filter((member) => workspace.access(projectId, { member }));
+      }
+      return overview;
+    });
 
     if (workspace) api.post('/hook-observations', async (req: AuthedRequest) => {
       const item = bindIdentity(req, HookObservationSchema.parse(req.body));
@@ -747,14 +826,14 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
       return { ok: true };
     });
 
-    if (workspace) api.post('/pr-status', async (req): Promise<WorkspacePrStatus> => {
+    if (workspace) api.post('/pr-status', async (req: AuthedRequest): Promise<WorkspacePrStatus> => {
       const input = z.object({ sourcePr: PullRequestUrlSchema, files: z.array(z.string()).max(6000) }).parse(req.body);
       const files = new Set(normalizeRepoPaths(input.files));
       const claims = storage.listActiveWips(projectId).flatMap((claim) => claim.files.filter((file) => files.has(file))
         .map((file) => ({ file, member: claim.memberId, branch: claim.branch })));
       const approvals = storage.listPrContracts(projectId, input.sourcePr).filter((contract) => contract.status === 'pending_approval')
         .map((contract) => `${contract.name}@${contract.contractVersion}`);
-      const handoffs = storage.listPrHandoffs(projectId, input.sourcePr).filter((task) => workspace.eventsByRepo.has(task.projectId))
+      const handoffs = storage.listPrHandoffs(projectId, input.sourcePr).filter((task) => workspace.access(task.projectId, req))
         .map((task) => ({ repo: task.projectId, title: task.title, status: task.status, checklist: {
           verified: task.dodChecklist.filter((item) => item.verified).length,
           total: task.dodChecklist.length,
@@ -990,7 +1069,7 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
         breaking: effectiveBreaking,
         projectId,
         schema: sanitizedSchema,
-        workflowProfile: subscribed && workflowProfile === 'flow' ? 'balanced' : workflowProfile,
+        workflowProfile: (subscribed || (workspace?.restricted && effectiveBreaking)) && workflowProfile === 'flow' ? 'balanced' : workflowProfile,
       });
       events.emit('event', { type: 'contract.proposed', data: { ...record, riskEval } });
       return record;
@@ -1025,9 +1104,14 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
       const target = toRepo ?? projectId;
       const targetEvents = target === projectId ? events : workspace?.eventsByRepo.get(target);
       if (!targetEvents) return reply.status(404).send({ error: 'NOT_FOUND', message: 'Repository is not in this workspace' });
+      if (workspace && !['member', 'maintainer'].includes(workspace.access(target, req) ?? '')) {
+        return forbidden(reply, 'Write access to the destination repository is required');
+      }
       if (body.sessionId && !ownsSession(req, body.sessionId)) return forbidden(reply, 'Session belongs to another member');
       const assignee = toMember && workspace ? storage.listMembers(membershipScope).find((member) => member.name === toMember) : undefined;
-      if (toMember && !assignee) return reply.code(400).send({ error: 'VALIDATION_ERROR', message: 'Choose an active workspace member by name' });
+      if (toMember && (!assignee || !['member', 'maintainer'].includes(workspace?.access(target, { member: assignee }) ?? ''))) {
+        return reply.code(400).send({ error: 'VALIDATION_ERROR', message: 'Choose an active member with write access to the destination' });
+      }
       const record = storage.createHandoff({
         ...body,
         projectId: target,
@@ -1044,7 +1128,9 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
       const { id } = req.params as { id: string };
       const { memberId, expectedVersion } = z.object({ memberId: z.string().min(1).nullable(), expectedVersion: z.number().int().positive() }).parse(req.body);
       const assignee = memberId ? storage.listMembers(membershipScope).find((member) => member.id === memberId) : undefined;
-      if (memberId && !assignee) return reply.code(400).send({ error: 'VALIDATION_ERROR', message: 'Choose an active workspace member' });
+      if (memberId && (!assignee || !['member', 'maintainer'].includes(workspace.access(projectId, { member: assignee }) ?? ''))) {
+        return reply.code(400).send({ error: 'VALIDATION_ERROR', message: 'Choose an active member with write access to this repository' });
+      }
       const record = storage.assignHandoff({ projectId, handoffId: id, expectedVersion,
         assignee: assignee && { id: assignee.id, name: assignee.name } });
       events.emit('event', { type: 'handoff.assigned', data: record });
@@ -1103,15 +1189,18 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
     // ---- HITL Approvals (ADMIN ONLY for decisions) ----
     api.get('/approvals/pending', async () => storage.listPendingApprovals(projectId));
 
-    api.post('/approvals/:id/decide', { preHandler: requireAdmin }, async (req) => {
+    api.post('/approvals/:id/decide', async (req: AuthedRequest, reply) => {
       const { id } = req.params as { id: string };
       const body = ApprovalDecideBody.parse(req.body);
+      if (req.actorRole !== 'admin' && !(req.reviewRepo === projectId && body.targetKind === 'contract' && storage.getContract(projectId, id)?.breaking)) {
+        return forbidden(reply, 'Only an admin or this repository’s maintainer can approve a breaking contract');
+      }
       const input = {
         projectId,
         targetKind: body.targetKind,
         targetId: id,
         decision: body.decision,
-        reviewer: body.reviewer,
+        reviewer: req.member?.name ?? body.reviewer,
         reason: body.reason,
       };
       const { approval, handoffs } = workspace

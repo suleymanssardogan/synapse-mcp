@@ -56,6 +56,7 @@ function showGate(message = '') {
   seenNotices = undefined;
   $('main').inert = false;
   $('team-btn').disabled = false;
+  for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close();
   $('app').hidden = true;
   $('gate').hidden = false;
   $('gate-error').textContent = message;
@@ -69,6 +70,7 @@ async function start() {
       throw err;
     });
     const lastRepo = workspace && sessionStorage.getItem(`synapse-repo-${workspace.workspaceId}`);
+    if (workspace && !workspace.repos.length) throw new Error('Ask the workspace admin to grant access to a repository.');
     selectedRepo = workspace?.repos.find((repo) => repo.id === lastRepo)?.id ?? workspace?.repos[0]?.id;
     me = await api('/me');
     await refresh();
@@ -217,6 +219,7 @@ async function refreshClients() {
 const safeRefresh = () =>
   refresh().catch((err) => {
     if (err.status === 401) showGate('Your key no longer works.');
+    else if (err.status === 403 && workspace) void start();
     else setLink(false);
   });
 
@@ -569,7 +572,7 @@ function renderApprovals() {
       el('div', { class: 'soft' }, `Proposed by ${item.proposedBy}`),
       el('pre', {}, detailOf(item) || 'No details provided.'),
       why,
-      me.role === 'admin'
+      me.role === 'admin' || (me.canReviewContracts && item.kind === 'contract' && item.breaking)
         ? el('div', { class: 'actions' },
             el('button', { class: 'primary', onclick: () => decide(item, 'approve') }, 'Approve'),
             el('button', {
