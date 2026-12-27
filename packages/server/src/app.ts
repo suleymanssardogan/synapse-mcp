@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { registerDashboard } from './dashboard.js';
 import { buildOverview, findFileConflicts } from './overview.js';
 import { buildWorkspaceInbox } from './inbox.js';
+import { buildBlockedWork } from './blocked-work.js';
 import { buildWorkspaceNotices, noticePreferenceKey } from './workspace-notices.js';
 import { githubRepoFromPr, githubRepoKey, readGitHubPullRequest, startPullRequestPolling } from './handoff-github.js';
 import { buildSummary, dueSummary } from './summary.js';
@@ -501,6 +502,8 @@ export function createWorkspaceServer(options: WorkspaceServerOptions): FastifyI
   }));
   app.get('/api/v1/workspace/inbox', { preHandler: authenticate }, async (req: AuthedRequest) =>
     buildWorkspaceInbox(storage, visibleRepos(req), req.reviewRepo ? undefined : req.member));
+  app.get('/api/v1/workspace/blocked-work', { preHandler: authenticate }, async (req: AuthedRequest) =>
+    buildBlockedWork(storage, visibleRepos(req)));
   app.get('/api/v1/workspace/events', { preHandler: authenticate }, async (req: AuthedRequest, reply) =>
     streamEvents(req, reply, visibleRepos(req).map((repo) => workspace.eventsByRepo.get(repo)!), { workspaceId: id }, false));
   app.get('/api/v1/workspace/notifications', { preHandler: authenticate }, async (req: AuthedRequest, reply) => {

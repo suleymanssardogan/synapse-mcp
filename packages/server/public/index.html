@@ -31,6 +31,7 @@
       <button role="tab" data-view="memory">Memory</button>
       <button role="tab" data-view="clients" id="clients-tab" hidden>Clients</button>
       <button role="tab" data-view="notifications" id="notifications-tab" hidden>Notifications</button>
+      <button role="tab" data-view="blocked" id="blocked-tab" hidden>Blocked</button>
     </nav>
     <div class="me">
       <span id="link" class="lamp" title="Connection">connecting</span>
@@ -40,6 +41,10 @@
   </header>
 
   <main id="main">
+    <section data-panel="blocked" id="view-blocked" hidden>
+      <div class="hero"><h1>Blocked work</h1></div>
+      <div id="blocked-work" aria-live="polite"></div>
+    </section>
     <section data-panel="inbox" id="view-inbox" hidden>
       <div class="hero"><h1>Workspace inbox</h1></div>
       <div id="inbox-scope" class="actions" role="group" aria-label="Inbox view" hidden>

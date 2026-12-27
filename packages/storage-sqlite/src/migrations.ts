@@ -284,4 +284,5 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
   { version: 13, sql: 'CREATE INDEX idx_audit_project_timestamp ON audit_events(project_id, timestamp);' },
   { version: 14, sql: 'ALTER TABLE handoffs ADD COLUMN checkpoint_json TEXT;' },
   { version: 15, sql: 'ALTER TABLE handoffs ADD COLUMN work_pr_json TEXT;' },
+  { version: 16, sql: 'ALTER TABLE file_queue ADD COLUMN enqueued_at TEXT;' },
 ];
