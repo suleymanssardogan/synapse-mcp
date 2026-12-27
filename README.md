@@ -176,6 +176,12 @@ synapse workspace connect http://192.168.1.20:4747 web --strict
 synapse doctor
 ```
 
+Use `synapse workspace bootstrap <url> --code <invite> --checkout api=/path/to/api --checkout web=/path/to/web`
+to join once and set up multiple local checkouts. Run a covered edit in each installed client when asked.
+Bootstrap reports a checkout as confirmed after the Hub receives its edit hook. Rerun the same command
+after fixing an incomplete setup. It reuses your key and checkout IDs. Omit `--checkout` to list available
+repo IDs, and use `--wait 0` to check existing reports without waiting.
+
 Open the Hub URL and sign in with the key in `~/.synapse/workspaces`. The **Now** view shows active claims,
 overlaps, and pending approvals across repositories. Select a repository for its live activity, approvals,
 handoffs, and memory. Revoking a teammate's key applies across the workspace.
