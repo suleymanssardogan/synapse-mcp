@@ -43,17 +43,24 @@ it('identifies personal cross-repo handoffs and updates assignments with authori
     expect((await work(first.token, reassigned.json().version, { branch: 'feat/wrong' })).statusCode).toBe(403);
     const taken = (await work(second.token, reassigned.json().version, { branch: 'feat/checkout' })).json();
     expect(taken).toMatchObject({ status: 'in_progress', workBranch: 'feat/checkout', assignee: { id: second.member.id } });
-    const save = (token: string, expectedVersion: number) => app.inject({ method: 'PUT',
+    const save = (token: string, expectedVersion: number, result = 'failed') => app.inject({ method: 'PUT',
       url: `/repos/web/api/v1/handoffs/${task.id}/checkpoint`, headers: bearer(token), payload: { expectedVersion, checkpoint: {
-        decisions: ['Keep pagination cursor opaque'], files: ['src/checkout.ts'], tests: [{ name: 'npm test', result: 'failed' }], nextStep: 'Fix checkout fixture',
+        decisions: ['Keep pagination cursor opaque'], files: ['src/checkout.ts'], tests: [{ name: 'npm test', result }], nextStep: 'Fix checkout fixture',
       } },
     });
     expect((await save(first.token, taken.version)).statusCode).toBe(403);
-    const saved = (await save(second.token, taken.version)).json();
+    const firstSaved = (await save(second.token, taken.version, 'passed')).json();
+    const saved = (await save(second.token, firstSaved.version)).json();
     expect((await save(second.token, taken.version)).statusCode).toBe(409);
     const incoming = await change(adminToken, saved.version, first.member.id);
     expect(incoming.json().checkpoint).toMatchObject({ savedBy: 'Alex', branch: 'feat/checkout', nextStep: 'Fix checkout fixture',
       files: ['src/checkout.ts'], tests: [{ name: 'npm test', result: 'failed' }] });
+    const history = `/repos/web/api/v1/handoffs/${task.id}/checkpoints`;
+    const latest = (await app.inject({ url: `${history}?limit=1`, headers: bearer(first.token) })).json();
+    expect(latest.revisions).toMatchObject([{ checkpoint: { savedBy: 'Alex', branch: 'feat/checkout', tests: [{ result: 'failed' }] } }]);
+    const prior = (await app.inject({ url: `${history}?limit=1&before=${latest.nextBefore}`, headers: bearer(first.token) })).json();
+    expect(prior.revisions).toMatchObject([{ checkpoint: { savedBy: 'Alex', tests: [{ result: 'passed' }] } }]);
+    expect((await app.inject({ url: history.replace('/repos/web/', '/repos/api/'), headers: bearer(first.token) })).statusCode).toBe(404);
     const resumed = (await work(first.token, incoming.json().version, { branch: 'feat/checkout' })).json();
     expect((await work(first.token, reassigned.json().version, { checks: [true] })).statusCode).toBe(409);
     const checked = (await work(first.token, resumed.version, { checks: [true] })).json();

@@ -294,4 +294,14 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
     );
     CREATE INDEX idx_handoff_dependents ON handoff_dependencies(prerequisite_id, handoff_id);
   ` },
+  { version: 18, sql: `
+    CREATE TABLE handoff_checkpoint_revisions (
+      revision INTEGER PRIMARY KEY,
+      handoff_id TEXT NOT NULL REFERENCES handoffs(id),
+      checkpoint_json TEXT NOT NULL
+    );
+    CREATE INDEX idx_handoff_checkpoint_history ON handoff_checkpoint_revisions(handoff_id, revision DESC);
+    INSERT INTO handoff_checkpoint_revisions (handoff_id, checkpoint_json)
+      SELECT id, checkpoint_json FROM handoffs WHERE checkpoint_json IS NOT NULL;
+  ` },
 ];

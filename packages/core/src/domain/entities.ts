@@ -245,6 +245,13 @@ export const HandoffCheckpointSchema = z.object({
   nextStep: z.string().trim().min(1).max(600),
 });
 export type HandoffCheckpoint = z.infer<typeof HandoffCheckpointSchema>;
+const HandoffCheckpointSnapshotSchema = HandoffCheckpointSchema.extend({
+  savedBy: z.string(), savedAt: z.string(), branch: z.string().optional(),
+});
+export interface HandoffCheckpointRevision {
+  revision: number;
+  checkpoint: z.infer<typeof HandoffCheckpointSnapshotSchema>;
+}
 
 export const AgentHandoffSchema = z.object({
   id: z.string().min(1),
@@ -260,7 +267,7 @@ export const AgentHandoffSchema = z.object({
   toAgentId: z.string().optional(),
   assignee: z.object({ id: z.string(), name: z.string() }).optional(),
   workBranch: z.string().optional(),
-  checkpoint: HandoffCheckpointSchema.extend({ savedBy: z.string(), savedAt: z.string(), branch: z.string().optional() }).optional(),
+  checkpoint: HandoffCheckpointSnapshotSchema.optional(),
   workPullRequest: LinkedPullRequestSchema.optional(),
   title: z.string().min(1).max(200),
   summary: z.string().min(1).max(2000),

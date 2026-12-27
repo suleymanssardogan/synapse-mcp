@@ -143,6 +143,13 @@ export function createSynapseMcpServer(bridge: BridgeService): McpServer {
   );
 
   server.tool(
+    'get_handoff_history',
+    'Read one saved handoff revision. Pass nextBefore as before to fetch the preceding revision.',
+    { handoffId: z.string().min(1), before: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional() },
+    async ({ handoffId, before }) => textResult(await bridge.getHandoffHistory(handoffId, before)),
+  );
+
+  server.tool(
     'save_handoff_checkpoint',
     'Save the continuation card for an assigned workspace handoff. Use get_context_detail(kind=handoff) from the destination repository to resume.',
     {

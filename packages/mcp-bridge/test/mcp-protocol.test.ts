@@ -61,6 +61,7 @@ describe('MCP Protocol & Stdio Hygiene Full Tests', () => {
         'claim_wip',
         'complete_handoff',
         'get_context_detail',
+        'get_handoff_history',
         'get_sprint_pulse',
         'propose_contract',
         'propose_decision',
