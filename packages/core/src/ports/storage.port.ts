@@ -341,6 +341,10 @@ export interface StoragePort extends GraphPort, TeamPort, InsightPort, WaitPort 
   setHandoffPullRequest(projectId: string, handoffId: string, expectedVersion: number, pullRequest: LinkedPullRequest): AgentHandoff;
   listTrackedHandoffPullRequests(projectId: string): AgentHandoff[];
   listOpenHandoffs(projectId: string, limit?: number): AgentHandoff[];
+  listHandoffDependencies(handoffId: string): Array<Pick<AgentHandoff, 'id' | 'projectId' | 'title' | 'status'>>;
+  listHandoffDependents(handoffId: string): Array<Pick<AgentHandoff, 'id' | 'projectId' | 'title' | 'status'>>;
+  setHandoffDependency(input: { projectId: string; handoffId: string; expectedVersion: number;
+    prerequisiteRepo: string; prerequisiteId: string; remove: boolean; actorId: string }): AgentHandoff;
   listPrHandoffs(sourceRepo: string, sourcePr: string): AgentHandoff[];
   updateHandoff(input: UpdateHandoffInput): AgentHandoff;
   getHandoff(projectId: string, id: string): AgentHandoff | undefined;

@@ -1237,6 +1237,53 @@ export class SqliteStorage implements StoragePort {
     return rows.map((row) => this.mapHandoff(row));
   }
 
+  listHandoffDependencies(handoffId: string) {
+    return this.linkedHandoffs(handoffId, false);
+  }
+
+  listHandoffDependents(handoffId: string) {
+    return this.linkedHandoffs(handoffId, true);
+  }
+
+  private linkedHandoffs(handoffId: string, dependents: boolean) {
+    const idColumn = dependents ? 'prerequisite_id' : 'handoff_id';
+    const linkedColumn = dependents ? 'handoff_id' : 'prerequisite_id';
+    const rows = this.db.prepare(`SELECT h.id, h.project_id, h.title, h.status FROM handoff_dependencies d
+      JOIN handoffs h ON h.id = d.${linkedColumn} WHERE d.${idColumn} = ? ORDER BY h.project_id, h.id`).all(handoffId) as SqlRow[];
+    return rows.map((row) => ({ id: String(row.id), projectId: String(row.project_id), title: String(row.title), status: row.status as HandoffStatus }));
+  }
+
+  private requireCompletedDependencies(handoffId: string): void {
+    if (this.listHandoffDependencies(handoffId).some((task) => task.status !== 'done')) {
+      throw new VerificationGateError('Finish the prerequisite handoffs first');
+    }
+  }
+
+  setHandoffDependency(input: Parameters<StoragePort['setHandoffDependency']>[0]): AgentHandoff {
+    return this.withTransaction(() => {
+      const current = this.getHandoff(input.projectId, input.handoffId);
+      if (!current) throw new NotFoundError('handoff', input.handoffId);
+      if (current.version !== input.expectedVersion) throw new ConcurrencyConflictError('handoff', current.id, input.expectedVersion);
+      if (current.status !== 'open' && current.status !== 'in_progress') throw new VerificationGateError('Dependencies can only be changed on active handoffs');
+      if (!this.getHandoff(input.prerequisiteRepo, input.prerequisiteId)) throw new NotFoundError('handoff', input.prerequisiteId);
+      if (!input.remove) {
+        const cycle = this.db.prepare(`WITH RECURSIVE ancestors(id) AS (SELECT ? UNION
+          SELECT d.prerequisite_id FROM handoff_dependencies d JOIN ancestors a ON a.id = d.handoff_id)
+          SELECT 1 FROM ancestors WHERE id = ?`).get(input.prerequisiteId, current.id);
+        if (cycle) throw new VerificationGateError('A handoff dependency cannot create a cycle');
+      }
+      const SQL = input.remove ? 'DELETE FROM handoff_dependencies WHERE handoff_id = ? AND prerequisite_id = ?'
+        : 'INSERT OR IGNORE INTO handoff_dependencies (handoff_id, prerequisite_id) VALUES (?, ?)';
+      const change = this.db.prepare(SQL).run(current.id, input.prerequisiteId);
+      if (!change.changes) return current;
+      const seq = this.appendAudit({ projectId: input.projectId, actorType: 'agent', actorId: input.actorId,
+        action: 'handoff.dependency', targetKind: 'handoff', targetId: current.id,
+        payload: { prerequisiteId: input.prerequisiteId, remove: input.remove }, summary: `Updated prerequisites for "${current.title}"` });
+      this.db.prepare('UPDATE handoffs SET version = ?, seq = ?, updated_at = ? WHERE id = ?').run(current.version + 1, seq, nowIso(), current.id);
+      return this.getHandoff(input.projectId, current.id)!;
+    });
+  }
+
   listPrHandoffs(sourceRepo: string, sourcePr: string): AgentHandoff[] {
     const rows = this.db.prepare('SELECT * FROM handoffs WHERE from_project_id = ? AND source_pr = ? ORDER BY seq')
       .all(sourceRepo, sourcePr) as SqlRow[];
@@ -1374,6 +1421,7 @@ export class SqliteStorage implements StoragePort {
       if (current.toAgentId && !current.assignee) throw new VerificationGateError('Ask an admin to assign this agent-directed handoff first');
       if (current.version !== input.expectedVersion) throw new ConcurrencyConflictError('handoff', current.id, input.expectedVersion);
       const taking = 'branch' in change;
+      if (taking) this.requireCompletedDependencies(current.id);
       if (current.status !== 'in_progress' && !(taking && current.status === 'open')) {
         throw new VerificationGateError('This handoff is not available for that action');
       }
@@ -1456,6 +1504,7 @@ export class SqliteStorage implements StoragePort {
       const policy = getWorkflowPolicy(input.workflowProfile ?? 'balanced');
       const nextDod = input.dodChecklist ?? current.dodChecklist;
       let targetStatus: HandoffStatus = input.status;
+      if (['in_progress', 'pending_approval', 'done'].includes(input.status)) this.requireCompletedDependencies(current.id);
       if (targetStatus === 'done' && input.actorType === 'agent' && policy.requireApprovalForHandoffDone) {
         targetStatus = 'pending_approval';
       }
@@ -1784,6 +1833,7 @@ export class SqliteStorage implements StoragePort {
       const current = this.getHandoff(input.projectId, input.targetId);
       if (!current) throw new NotFoundError('handoff', input.targetId);
       const nextStatus: HandoffStatus = input.decision === 'approve' ? 'done' : 'rejected';
+      if (nextStatus === 'done') this.requireCompletedDependencies(current.id);
       assertHandoffTransition(current.status, nextStatus, current.dodChecklist, false);
       const nextVersion = current.version + 1;
       const seq = this.appendAudit({

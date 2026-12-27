@@ -285,4 +285,13 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
   { version: 14, sql: 'ALTER TABLE handoffs ADD COLUMN checkpoint_json TEXT;' },
   { version: 15, sql: 'ALTER TABLE handoffs ADD COLUMN work_pr_json TEXT;' },
   { version: 16, sql: 'ALTER TABLE file_queue ADD COLUMN enqueued_at TEXT;' },
+  { version: 17, sql: `
+    CREATE TABLE handoff_dependencies (
+      handoff_id TEXT NOT NULL REFERENCES handoffs(id),
+      prerequisite_id TEXT NOT NULL REFERENCES handoffs(id),
+      PRIMARY KEY(handoff_id, prerequisite_id),
+      CHECK(handoff_id != prerequisite_id)
+    );
+    CREATE INDEX idx_handoff_dependents ON handoff_dependencies(prerequisite_id, handoff_id);
+  ` },
 ];
