@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { PulseData, ReserveWipResult, WipClaim, describeOverlap, overlapsBetween } from '@synapse-mcp/core';
+import { PulseData, ReserveWipResult, WipClaim, WorkspaceIdSchema, describeOverlap, overlapsBetween } from '@synapse-mcp/core';
 import { loadCredentials, loadSynapseConfig } from './commands.js';
 import { Change, HookAnswer, HookInput, HookTool, Verdict, answerFor, canAsk, readHookEvent } from './hook-events.js';
 import { HOOK_FILES, hasGuard } from './tools.js';
@@ -16,6 +16,16 @@ export interface GuardOptions {
 }
 
 const TIMEOUT_MS = 2500;
+export const CHECKOUT_HOOK_ID_FILE = path.join('.synapse', 'checkout-id');
+
+function readCheckoutHookId(root: string): string | undefined {
+  try {
+    const parsed = WorkspaceIdSchema.safeParse(fs.readFileSync(path.join(root, CHECKOUT_HOOK_ID_FILE), 'utf8').trim());
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export function findRepoRoot(start: string): string | undefined {
   let dir = path.resolve(start);
@@ -286,6 +296,7 @@ export async function runHook(input: HookInput, opts: GuardOptions = {}): Promis
         strict: Boolean(opts.strict),
         memberId: hub.member,
         agentId: hub.agentId,
+        checkoutId: readCheckoutHookId(root),
       }, 400).catch(() => undefined) : undefined;
       try {
         if (strictBefore) return answer(await reserve(hub, root, sessionId, edits));

@@ -848,10 +848,22 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
       return overview;
     });
 
+    const checkoutReportKey = (memberId: string, checkoutId: string) => `checkout-hook:${memberId}:${checkoutId}`;
     if (workspace) api.post('/hook-observations', async (req: AuthedRequest) => {
       const item = bindIdentity(req, HookObservationSchema.parse(req.body));
       storage.recordHookObservation(projectId, { ...item, memberKey: req.member?.id ?? `shared:${item.memberId}` });
+      if (req.member && item.checkoutId && item.event === 'before') {
+        storage.setHubState(projectId, checkoutReportKey(req.member.id, item.checkoutId), JSON.stringify({
+          client: item.client, lastSeenAt: new Date().toISOString(),
+        }));
+      }
       return { ok: true };
+    });
+    if (workspace) api.get('/hook-observations/checkout/:id', async (req: AuthedRequest, reply) => {
+      if (!req.member || req.reviewRepo) return forbidden(reply, 'Use a personal workspace key to check checkout activity');
+      const { id } = z.object({ id: WorkspaceIdSchema }).parse(req.params);
+      const report = storage.getHubState(projectId, checkoutReportKey(req.member.id, id));
+      return { report: report ? JSON.parse(report) as { client: string; lastSeenAt: string } : null };
     });
 
     if (workspace) api.post('/pr-status', async (req: AuthedRequest): Promise<WorkspacePrStatus> => {

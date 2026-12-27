@@ -21,7 +21,7 @@ import { installPrComment } from './pr-comment.js';
 import { TOOLS, SetupResult, parseTools, setupTools } from './tools.js';
 import { askForFile, collectFreed } from './wait.js';
 import { syncOnce } from './watch.js';
-import { addWorkspaceRepo, backupWorkspace, configureWorkspaceGithubRepo, connectWorkspaceRepo, initWorkspace, inviteToWorkspace, joinWorkspace, listWorkspaceAccess, listWorkspaceRepos, listWorkspaceSubscriptions, setWorkspaceAccess, setWorkspaceSubscription, startWorkspace } from './workspace.js';
+import { addWorkspaceRepo, backupWorkspace, bootstrapWorkspace, configureWorkspaceGithubRepo, connectWorkspaceRepo, initWorkspace, inviteToWorkspace, joinWorkspace, listWorkspaceAccess, listWorkspaceRepos, listWorkspaceSubscriptions, setWorkspaceAccess, setWorkspaceSubscription, startWorkspace } from './workspace.js';
 import { workspacePrStatus } from './workspace-pr-status.js';
 
 function reportSetup(tools: readonly HookTool[], result: SetupResult): void {
@@ -198,6 +198,23 @@ workspace.command('connect <url> <repo>')
     const result = await connectWorkspaceRepo({ cwd, url, repo });
     console.log(`Connected ${result.projectId} at ${result.configPath}`);
     if (tools.length) reportSetup(tools, setupTools(cwd, { tools, strict: opts.strict, servers: true }));
+  });
+
+workspace.command('bootstrap <url>')
+  .description('Join once, connect your checkouts and verify their first edit hook')
+  .option('--code <invite>', 'One-time invite code for first setup')
+  .option('--checkout <repo=path...>', 'Select local checkouts by workspace repo ID')
+  .option('--tools <list>', `Comma-separated: ${TOOLS.join(',')}, or all`)
+  .option('--strict', 'Require a Hub reservation before covered edits')
+  .option('--wait <seconds>', 'Wait this long for a hook report after setup', Number, 30)
+  .action(async (url, opts) => {
+    const result = await bootstrapWorkspace({ url, code: opts.code, mappings: opts.checkout ?? [], tools: parseTools(opts.tools),
+      waitSeconds: opts.wait, strict: opts.strict, onSetup: () => console.log('Open the configured client and try an edit in each checkout so its hook can report.') });
+    if (!result.results.length) console.log(`Choose checkouts with --checkout repo=/path. Available: ${result.repos.join(', ')}`);
+    for (const row of result.results) {
+      console.log(`${row.projectId} · ${row.cwd} · ${row.error ?? (row.report ? `Hook confirmed (${row.report.client})` : 'Waiting for the first edit hook. Rerun to check again.')}`);
+    }
+    if (result.results.some((row) => row.error || !row.report)) process.exitCode = 1;
   });
 
 program

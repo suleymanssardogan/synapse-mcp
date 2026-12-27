@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import {
   ContractSubscription, ContractSubscriptionSchema, GitHubRepoSchema, PrivacyMode, PrivacyModeSchema, RepoAccessRole, RepoAccessRoleSchema, RepoIdSchema, SynapseConfigSchema, SynapseCredentialsSchema,
@@ -9,10 +11,13 @@ import {
 import { createWorkspaceServer, notifierFromEnv, parseSummaryTime } from '@synapse-mcp/server';
 import { SqliteStorage } from '@synapse-mcp/storage-sqlite';
 import {
-  configureProject, ensureGitignoreEntry, loadCredentials, loadSynapseConfig, resolveToken, runBackup, saveCredentials,
+  configureProject, ensureGitignoreEntry, loadCredentials, loadSynapseConfig, resolveToken, runBackup, runDoctor, saveCredentials,
 } from './commands.js';
 import { IdeAdapter } from './adapters.js';
 import { buildTeamPackage } from './package.js';
+import { CHECKOUT_HOOK_ID_FILE } from './guard.js';
+import { HookTool } from './hook-events.js';
+import { checkToolSetup, setupTools } from './tools.js';
 
 const WORKSPACE_CONFIG = '.synapse-workspace.json';
 const workspaceDatabase = (cwd: string) => path.join(cwd, '.synapse', 'workspace.db');
@@ -218,4 +223,90 @@ export async function connectWorkspaceRepo(opts: { cwd: string; url: string; rep
   }
   const config = SynapseConfigSchema.parse({ ...existing, ...health, hubUrl });
   return { ...configureProject(opts.cwd, config, opts.adapters), projectId };
+}
+
+interface CheckoutSetup {
+  projectId: string;
+  cwd: string;
+  checkoutId?: string;
+  error?: string;
+  report?: { client: string; lastSeenAt: string } | null;
+}
+
+function checkoutMapping(mapping: string) {
+  const separator = mapping.indexOf('=');
+  if (separator <= 0 || separator === mapping.length - 1) throw new Error('Use --checkout repo=/path/to/checkout');
+  const projectId = RepoIdSchema.parse(mapping.slice(0, separator));
+  const folder = path.resolve(mapping.slice(separator + 1));
+  try {
+    const root = execFileSync('git', ['-C', folder, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    return { projectId, cwd: fs.realpathSync(root) };
+  } catch {
+    throw new Error(`No Git checkout at ${folder}`);
+  }
+}
+
+export async function bootstrapWorkspace(opts: { url: string; code?: string; mappings: string[]; tools: HookTool[];
+  waitSeconds: number; strict?: boolean; onSetup?: () => void }) {
+  const wait = z.number().finite().min(0).max(180).parse(opts.waitSeconds);
+  const checkouts = opts.mappings.map(checkoutMapping);
+  if (new Set(checkouts.map(({ cwd }) => cwd)).size !== checkouts.length) throw new Error('Use one mapping per checkout');
+  const url = hubBase(opts.url);
+  const { workspaceId } = await request(url, '/health', WorkspaceIdentity);
+  if (!loadCredentials('', workspaceId) && !process.env.SYNAPSE_AGENT_TOKEN) {
+    if (!opts.code) throw new Error('An invite code is required for the first bootstrap');
+    await joinWorkspace(url, opts.code);
+  }
+  const token = resolveToken({ projectId: url, workspaceId }, 'agent');
+  const index = await listWorkspaceRepos(url);
+  if (index.workspaceId !== workspaceId) throw new Error('The workspace changed during setup');
+  const repos = index.repos.map((repo) => repo.id);
+  const results: CheckoutSetup[] = [];
+  for (const { projectId, cwd } of checkouts) {
+    try {
+      if (!repos.includes(projectId)) throw new Error('You do not have access to this repository');
+      const origin = `${url}/repos/${projectId}`;
+      const identity = await request(origin, '/api/v1/me', RepoHealth.pick({ projectId: true, workspaceId: true }).extend({
+        repoRole: RepoAccessRoleSchema, personal: z.boolean(),
+      }), { token });
+      if (identity.workspaceId !== workspaceId || identity.projectId !== projectId) throw new Error('Hub repository differs from the requested repository.');
+      if (!identity.personal || identity.repoRole === 'guest') throw new Error('Bootstrap requires a personal key with repository write access');
+      await connectWorkspaceRepo({ cwd, url, repo: projectId });
+      const marker = path.join(cwd, CHECKOUT_HOOK_ID_FILE);
+      fs.mkdirSync(path.dirname(marker), { recursive: true });
+      try { fs.writeFileSync(marker, `${randomUUID()}\n`, { flag: 'wx', mode: 0o600 }); } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      }
+      const checkoutId = WorkspaceIdSchema.parse(fs.readFileSync(marker, 'utf8').trim());
+      const strict = opts.strict ?? opts.tools.some((tool) => checkToolSetup(cwd, tool).some((check) => check.pass && check.detail.includes('(strict)')));
+      const setup = setupTools(cwd, { tools: opts.tools, strict, servers: true });
+      if (setup.skipped.length) throw new Error(setup.skipped.map((file) => `${file.file} (${file.reason})`).join(', '));
+      const doctor = await runDoctor(cwd, opts.tools);
+      if (!doctor.ok) throw new Error(doctor.checks.filter((item) => !item.pass).map((item) => `${item.name} (${item.detail})`).join(', '));
+      results.push({ projectId, cwd, checkoutId, report: null });
+    } catch (err) {
+      results.push({ projectId, cwd, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  const Report = z.object({ report: z.object({ client: z.string(), lastSeenAt: z.string() }).nullable() });
+  const query = async (checkout: CheckoutSetup) => {
+    const origin = `${url}/repos/${checkout.projectId}`;
+    try {
+      const result = await request(origin, `/api/v1/hook-observations/checkout/${checkout.checkoutId}`, Report, { token });
+      checkout.error = undefined;
+      checkout.report = result.report;
+    } catch (err) {
+      checkout.error = err instanceof Error ? err.message : String(err);
+    }
+  };
+  const pending = () => results.filter((checkout) => checkout.checkoutId && !checkout.report);
+  await Promise.all(pending().map(query));
+  if (pending().length && wait > 0) opts.onSetup?.();
+  const until = Date.now() + wait * 1000;
+  while (pending().length && Date.now() < until) {
+    await delay(Math.min(1000, Math.max(0, until - Date.now())));
+    await Promise.all(pending().map(query));
+  }
+  return { repos, results };
 }

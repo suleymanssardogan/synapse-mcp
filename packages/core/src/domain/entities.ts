@@ -97,6 +97,7 @@ export const HookObservationSchema = z.object({
   strict: z.boolean(),
   memberId: z.string().min(1).max(128),
   agentId: z.string().min(1).max(128),
+  checkoutId: WorkspaceIdSchema.optional(),
 });
 export type HookObservation = z.infer<typeof HookObservationSchema> & { memberKey: string };
 export type RecordedHookObservation = HookObservation & { lastSeenAt: string };
