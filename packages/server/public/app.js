@@ -487,6 +487,7 @@ function openHandoff(item) {
     el('p', { class: 'soft' }, `${label(task.status.replaceAll('_', ' '))}${task.workBranch ? ` · ${task.workBranch}` : ''}`),
     el('p', {}, task.summary),
     ...(task.checkpoint ? [continuationCard(task.checkpoint)] : []),
+    ...(task.checkpoint ? [checkpointHistory(task.id, prefix)] : []),
     ...(task.sourcePr ? [el('a', { href: task.sourcePr, rel: 'noreferrer', target: '_blank' }, 'Source pull request')] : []),
     ...handoffGitLinks(item, task, prefix),
     ...handoffDependencies(item, task, prefix),
@@ -526,13 +527,68 @@ function handoffGitLinks(item, task, prefix) {
   return [...nodes, el('div', {}, field, button, status)];
 }
 
-function continuationCard(card) {
+function continuationCard(card, title = 'Continuation card') {
   const listSection = (title, rows) => rows.length ? [el('h3', {}, title), el('ul', {}, ...rows.map((row) => el('li', {}, row)))] : [];
-  return el('div', { class: 'card' }, el('h3', {}, 'Continuation card'),
+  return el('div', { class: 'card' }, title ? el('h3', {}, title) : null,
     el('p', { class: 'soft' }, `${card.savedBy}${card.branch ? ` · ${card.branch}` : ''} · ${new Date(card.savedAt).toLocaleString()}`),
     el('p', {}, el('strong', {}, 'Next step'), ` · ${card.nextStep}`),
     ...listSection('Decisions', card.decisions), ...listSection('Changed files', card.files),
     ...listSection('Reported tests', card.tests.map((test) => `${test.name} · ${test.result}`)));
+}
+
+function checkpointChanges(previous, current) {
+  const changes = [];
+  if (previous.branch !== current.branch) changes.push(`Branch · ${previous.branch ?? 'Unrecorded'} → ${current.branch ?? 'Unrecorded'}`);
+  for (const decision of current.decisions) if (!previous.decisions.includes(decision)) changes.push(`Decision added · ${decision}`);
+  for (const decision of previous.decisions) if (!current.decisions.includes(decision)) changes.push(`Decision removed · ${decision}`);
+  const previousTests = new Map(previous.tests.map((test) => [test.name, test.result]));
+  for (const test of current.tests) {
+    const old = previousTests.get(test.name);
+    if (old !== test.result) changes.push(`${test.name} · ${old ? `${old} → ` : ''}${test.result}`);
+  }
+  return changes;
+}
+
+function checkpointHistory(taskId, prefix) {
+  const revisions = [];
+  const content = el('div');
+  const panel = el('details', {}, el('summary', {}, 'Continuation history'), content);
+  let initialized = false;
+  const load = async (before) => {
+    const status = el('p', { class: 'soft', role: 'status' }, 'Loading revisions…');
+    content.querySelector('.older-revisions')?.remove();
+    content.append(status);
+    try {
+      const query = new URLSearchParams({ limit: '6' });
+      if (before) query.set('before', before);
+      const result = await request(prefix, `/handoffs/${encodeURIComponent(taskId)}/checkpoints?${query}`);
+      if (!panel.isConnected) return;
+      revisions.push(...result.revisions);
+      const expanded = new Set([...content.querySelectorAll('details[open]')].map((row) => row.dataset.revision));
+      content.replaceChildren(...revisions.map((entry, index) => {
+        const card = entry.checkpoint;
+        const previous = revisions[index + 1]?.checkpoint;
+        const changes = previous ? checkpointChanges(previous, card) : [];
+        const details = el('details', { 'data-revision': entry.revision },
+          el('summary', {}, `${card.savedBy} · ${new Date(card.savedAt).toLocaleString()}${card.branch ? ` · ${card.branch}` : ''}`),
+          ...(changes.length ? [el('ul', {}, ...changes.map((change) => el('li', {}, change)))] : []),
+          continuationCard(card, ''));
+        details.open = expanded.has(String(entry.revision));
+        return details;
+      }));
+      if (!revisions.length) content.append(empty('No saved revisions.'));
+      if (result.nextBefore) content.append(el('button', { class: 'chip older-revisions', onclick: () => load(result.nextBefore) }, 'Load older revisions'));
+    } catch (err) {
+      status.textContent = err.message;
+      content.append(el('button', { class: 'chip older-revisions', onclick: () => { status.remove(); void load(before); } }, 'Retry'));
+    }
+  };
+  panel.addEventListener('toggle', () => {
+    if (!panel.open || initialized) return;
+    initialized = true;
+    void load();
+  });
+  return panel;
 }
 
 function canWorkOnHandoff(task) {

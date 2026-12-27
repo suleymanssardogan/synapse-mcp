@@ -207,6 +207,8 @@ Before switching agents, the assignee can call `save_handoff_checkpoint` with th
 version, decisions, changed paths, reported test results and the next step. The panel shows the card on
 the handoff. The incoming agent can open it with `get_context_detail` using `kind: "handoff"` in the
 destination checkout. Reassignment preserves the saved card and its branch.
+The handoff's **Continuation history** shows earlier revisions and changes to branches, decisions, and
+reported test results. Agents can read revisions through `get_handoff_history` and follow `nextBefore`.
 
 See the [five-person workspace pilot](docs/WORKSPACE_PILOT.md) for the two fixture scenarios, the scripted
 control, and reporting for native-client observations.

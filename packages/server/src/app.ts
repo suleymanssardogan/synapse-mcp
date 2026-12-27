@@ -1137,6 +1137,15 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
     });
 
     // ---- Handoffs ----
+    if (workspace) api.get('/handoffs/:id/checkpoints', async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const { before, limit } = z.object({ before: z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
+        limit: z.coerce.number().int().min(1).max(20).default(6) }).parse(req.query);
+      if (!storage.getHandoff(projectId, id)) return reply.code(404).send({ error: 'NOT_FOUND', message: 'Handoff not found' });
+      const rows = storage.listHandoffCheckpointRevisions(projectId, id, limit + 1, before);
+      const revisions = rows.slice(0, limit);
+      return { revisions, nextBefore: rows.length > limit ? revisions.at(-1)?.revision : undefined };
+    });
     if (workspace) api.put('/handoffs/:id/dependency', async (req: AuthedRequest, reply) => {
       const { id } = req.params as { id: string };
       const body = z.object({ expectedVersion: z.number().int().positive(), prerequisiteRepo: RepoIdSchema,

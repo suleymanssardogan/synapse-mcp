@@ -28,6 +28,7 @@ import {
   GraphNodeKind,
   GraphScope,
   HandoffStatus,
+  HandoffCheckpointRevision,
   HookObservation,
   LinkedPullRequest,
   INACTIVE_GRAPH_STATUSES,
@@ -1455,14 +1456,24 @@ export class SqliteStorage implements StoragePort {
       const now = nowIso();
       const checkpoint = { ...input.checkpoint, files: normalizeRepoPaths(input.checkpoint.files), savedBy: input.actorName,
         savedAt: now, branch: current.workBranch };
+      const checkpointJson = JSON.stringify(checkpoint);
       const seq = this.appendAudit({ projectId: input.projectId, actorType: input.admin ? 'human' : 'agent', actorId: input.actorName,
         action: 'handoff.checkpoint', targetKind: 'handoff', targetId: current.id,
         payload: { branch: checkpoint.branch, files: checkpoint.files }, summary: `Saved the continuation card for "${current.title}"`,
       });
       this.db.prepare('UPDATE handoffs SET checkpoint_json = ?, version = ?, seq = ?, updated_at = ? WHERE project_id = ? AND id = ?')
-        .run(JSON.stringify(checkpoint), current.version + 1, seq, now, input.projectId, current.id);
+        .run(checkpointJson, current.version + 1, seq, now, input.projectId, current.id);
+      this.db.prepare('INSERT INTO handoff_checkpoint_revisions (handoff_id, checkpoint_json) VALUES (?, ?)').run(current.id, checkpointJson);
       return this.getHandoff(input.projectId, current.id)!;
     });
+  }
+
+  listHandoffCheckpointRevisions(projectId: string, handoffId: string, limit: number, before?: number): HandoffCheckpointRevision[] {
+    const rows = this.db.prepare(`SELECT r.revision, r.checkpoint_json FROM handoff_checkpoint_revisions r
+      JOIN handoffs h ON h.id = r.handoff_id WHERE h.project_id = ? AND h.id = ?
+      AND (? IS NULL OR r.revision < ?) ORDER BY r.revision DESC LIMIT ?`)
+      .all(projectId, handoffId, before ?? null, before ?? null, limit) as SqlRow[];
+    return rows.map((row) => ({ revision: Number(row.revision), checkpoint: JSON.parse(String(row.checkpoint_json)) as HandoffCheckpointRevision['checkpoint'] }));
   }
 
   listTrackedHandoffPullRequests(projectId: string): AgentHandoff[] {

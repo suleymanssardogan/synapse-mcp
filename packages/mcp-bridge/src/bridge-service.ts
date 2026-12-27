@@ -398,6 +398,14 @@ export class BridgeService {
     return { handoffId: task.id, version: task.version, savedAt: task.checkpoint?.savedAt };
   }
 
+  async getHandoffHistory(handoffId: string, before?: number): Promise<string> {
+    this.breaker.checkAndRecord(`${this.getSessionId()}:get_handoff_history`);
+    const query = new URLSearchParams({ limit: '1' });
+    if (before !== undefined) query.set('before', String(before));
+    const history = await this.client.request<unknown>('GET', `/api/v1/handoffs/${encodeURIComponent(handoffId)}/checkpoints?${query}`);
+    return PromptSanitizer.wrapUntrustedData(`team_handoff_history_${handoffId}`, history, 32_000);
+  }
+
   async shareLesson(params: {
     scope?: GraphScope;
     symptom: string;
