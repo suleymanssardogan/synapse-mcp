@@ -12,8 +12,13 @@ export function buildWorkspaceNotices(storage: StoragePort, repos: readonly stri
     mode: storage.getHubState(scope, noticePreferenceKey(member.id, repo)) === 'daily' ? 'daily' as const : 'instant' as const,
   }));
   const priority = repos.flatMap((repo) => [
-    ...storage.listOpenHandoffs(repo).filter((task) => task.assignee?.id === member.id && task.status === 'open')
-      .map((task) => ({ key: `handoff:${repo}:${task.id}`, repo, title: task.title, handoffId: task.id, timestamp: task.updatedAt })),
+    ...storage.listOpenHandoffs(repo).filter((task) => task.assignee?.id === member.id && ['open', 'in_progress'].includes(task.status))
+      .flatMap((task) => {
+        const prerequisites = storage.listHandoffDependencies(task.id);
+        if ((!prerequisites.length && task.status !== 'open') || prerequisites.some((dependency) => dependency.status !== 'done')) return [];
+        return [{ key: `handoff:${repo}:${task.id}${prerequisites.length ? ':ready' : ''}`, repo,
+          title: prerequisites.length ? `Ready · ${task.title}` : task.title, handoffId: task.id, timestamp: task.updatedAt }];
+      }),
     ...storage.listFileQueue(repo, member.id).flatMap((item) => item.offerUntil ? [{ key: `queue:${repo}:${item.file}:${item.offerUntil}`,
       repo, title: `Your turn to edit ${item.file}`, file: item.file, offerUntil: item.offerUntil }] : []),
   ]);

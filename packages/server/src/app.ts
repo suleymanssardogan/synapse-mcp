@@ -593,6 +593,14 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
   const decisionEngine: DecisionEnginePort = options.decisionEngine ?? new CascadeDecisionEngine();
   const events = workspace?.eventsByRepo.get(projectId) ?? new EventEmitter();
   events.setMaxListeners(100);
+  const notifyDependents = (handoffId: string) => {
+    if (!workspace) return;
+    for (const task of storage.listHandoffDependents(handoffId)) {
+      if (task.status !== 'done' && storage.listHandoffDependencies(task.id).every((dependency) => dependency.status === 'done')) {
+        workspace.eventsByRepo.get(task.projectId)?.emit('event', { type: 'handoff.ready', data: { id: task.id } });
+      }
+    }
+  };
 
   // Tell people once per overlap, not on every re-claim.
   const announced = new Set<string>();
@@ -949,8 +957,13 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
       else if (kind === 'contract') item = storage.getContract(projectId, id);
       else if (kind === 'handoff') {
         const task = storage.getHandoff(projectId, id);
-        if (task) item = { ...task, githubRepo: workspace?.githubRepo(projectId),
-          canWorkHere: workspace ? req.repoRole !== 'guest' && !req.reviewRepo : undefined };
+        if (task) {
+          const dependencies = workspace ? storage.listHandoffDependencies(task.id) : [];
+          item = { ...task, githubRepo: workspace?.githubRepo(projectId),
+            canWorkHere: workspace ? req.repoRole !== 'guest' && !req.reviewRepo : undefined,
+            dependencies: workspace ? dependencies.filter((dependency) => workspace.access(dependency.projectId, req)) : undefined,
+            waitingOnDependencies: workspace ? dependencies.some((dependency) => dependency.status !== 'done') : undefined };
+        }
       }
       else if (kind === 'lesson') item = storage.getLesson(projectId, id);
       else return reply.status(400).send({ error: 'INVALID_KIND', message: `Unsupported kind "${kind}"` });
@@ -1112,6 +1125,20 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
     });
 
     // ---- Handoffs ----
+    if (workspace) api.put('/handoffs/:id/dependency', async (req: AuthedRequest, reply) => {
+      const { id } = req.params as { id: string };
+      const body = z.object({ expectedVersion: z.number().int().positive(), prerequisiteRepo: RepoIdSchema,
+        prerequisiteId: z.string().min(1).max(100), remove: z.boolean().default(false) }).parse(req.body);
+      const task = storage.getHandoff(projectId, id);
+      if (!task) return reply.code(404).send({ error: 'NOT_FOUND', message: 'Handoff not found' });
+      if (req.actorRole !== 'admin' && (!req.member || task.assignee?.id !== req.member.id)) {
+        return forbidden(reply, 'Only the assignee or an admin can change prerequisites');
+      }
+      if (!workspace.access(body.prerequisiteRepo, req)) return forbidden(reply, 'Access to the prerequisite repository is required');
+      const updated = storage.setHandoffDependency({ ...body, projectId, handoffId: id, actorId: req.member?.name ?? 'admin' });
+      events.emit('event', { type: 'handoff.updated', data: updated });
+      return updated;
+    });
     if (workspace) api.put('/handoffs/:id/pull-request', async (req: AuthedRequest, reply) => {
       const { id } = req.params as { id: string };
       const body = z.object({ url: PullRequestUrlSchema, expectedVersion: z.number().int().positive() }).parse(req.body);
@@ -1212,6 +1239,7 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
         workflowProfile,
       });
       events.emit('event', { type: 'handoff.updated', data: updated });
+      if (updated.status === 'done') notifyDependents(updated.id);
       return updated;
     });
 
@@ -1252,6 +1280,7 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
         ? storage.decideWorkspaceApproval(input, [...workspace.eventsByRepo.keys()])
         : { approval: storage.decideApproval(input), handoffs: [] };
       for (const handoff of handoffs) workspace?.eventsByRepo.get(handoff.projectId)?.emit('event', { type: 'handoff.assigned', data: handoff });
+      if (body.targetKind === 'handoff' && approval.status === 'done') notifyDependents(approval.id);
       events.emit('event', {
         type: 'approval.resolved',
         data: { targetKind: body.targetKind, id, decision: body.decision },

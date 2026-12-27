@@ -183,6 +183,8 @@ The workspace **Inbox** collects open handoffs and pending approvals from every 
 file you waited for is free. Open a handoff directly from the inbox to read its summary and checklist.
 **Blocked** links to queues waiting 15 minutes, reviews waiting 24 hours, and in-progress handoffs without
 an update for 48 hours. It includes only the repositories you can access.
+From an active handoff, the assignee or an admin can add another repo's handoff as a prerequisite. Dependent
+work becomes ready when all prerequisites are complete, and its assignee receives a priority notice.
 Sign in with your personal workspace key to switch between **Assigned to me** and **All team**. Agents
 can set `toMember` to an active teammate's exact name in `send_agent_handoff`. Workspace admins can
 also change or clear an assignee from an open handoff's details.

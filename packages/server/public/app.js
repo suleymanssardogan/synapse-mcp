@@ -173,7 +173,7 @@ async function refreshInbox() {
     const groups = [];
     const handoffs = mine ? inbox.handoffs.filter((handoff) => handoff.assignedToMe) : inbox.handoffs;
     if (handoffs.length) groups.push(group('Handoffs', handoffs.map((h) => item(h.title,
-      `${h.fromRepo ? `${h.fromRepo} → ` : ''}${h.repo} · ${h.to}${h.pullRequestState ? ` · PR ${h.pullRequestState}` : ''}`, () => openHandoff(h)))));
+      `${h.fromRepo ? `${h.fromRepo} → ` : ''}${h.repo} · ${h.to}${h.waitingOnDependencies ? ' · Waiting for prerequisites' : ''}${h.pullRequestState ? ` · PR ${h.pullRequestState}` : ''}`, () => openHandoff(h)))));
     if (!mine && inbox.approvals.length) groups.push(group('Pending approvals', inbox.approvals.map((a) => item(a.title,
       `${a.repo} · ${a.kind}`, () => openReview(a)))));
     if (inbox.freed.length) groups.push(group('Files now free', inbox.freed.map((f) => item(f.file,
@@ -209,6 +209,8 @@ async function refreshBlockedWork() {
       ...section('Pending reviews', work.approvals.map((row) => item(row.title, row, 'Awaiting approval', 'Open review', () => openReview(row)))),
       ...section('Quiet handoffs', work.handoffs.map((row) => item(row.title, row,
         row.assignee ? `${row.assignee} · No recent update` : 'No recent update', 'Open handoff', () => openHandoff(row)))),
+      ...section('Prerequisites', (work.dependencies ?? []).map((row) =>
+        item(row.title, row, 'Waiting on another handoff', 'Open handoff', () => openHandoff(row)))),
     ], 'No long waits or stale work.');
   } catch (err) {
     if (page === navigation && !$('view-blocked').hidden) fill('blocked-work', [], err.message);
@@ -487,6 +489,7 @@ function openHandoff(item) {
     ...(task.checkpoint ? [continuationCard(task.checkpoint)] : []),
     ...(task.sourcePr ? [el('a', { href: task.sourcePr, rel: 'noreferrer', target: '_blank' }, 'Source pull request')] : []),
     ...handoffGitLinks(item, task, prefix),
+    ...handoffDependencies(item, task, prefix),
     ...(task.dodChecklist.length && !(task.status === 'in_progress' && canWorkOnHandoff(task)) ? [el('ul', {}, ...task.dodChecklist.map((check) => el('li', {},
       check.item, el('span', { class: 'badge' }, check.verified ? 'Done' : 'Open'))))] : []),
     ...(canWorkOnHandoff(task) ? [handoffWork(item, task, prefix)] : []),
@@ -533,8 +536,45 @@ function continuationCard(card) {
 }
 
 function canWorkOnHandoff(task) {
-  return me.personal && task.canWorkHere !== false && ((task.status === 'open' && !task.assignee && !task.toAgentId) ||
+  return me.personal && task.canWorkHere !== false && !task.waitingOnDependencies && ((task.status === 'open' && !task.assignee && !task.toAgentId) ||
     (['open', 'in_progress'].includes(task.status) && task.assignee?.id === me.memberId));
+}
+
+function handoffDependencies(item, task, prefix) {
+  const dependencies = task.dependencies ?? [];
+  const canEdit = task.canWorkHere !== false && ['open', 'in_progress'].includes(task.status) &&
+    (me.role === 'admin' || (me.personal && task.assignee?.id === me.memberId));
+  if (!canEdit && !dependencies.length && !task.waitingOnDependencies) return [];
+  const notice = el('p', { class: 'error', role: 'status' });
+  const change = async (dependency, remove) => {
+    try {
+      await request(prefix, `/handoffs/${encodeURIComponent(task.id)}/dependency`, { method: 'PUT',
+        body: JSON.stringify({ expectedVersion: task.version, prerequisiteRepo: dependency.projectId, prerequisiteId: dependency.id, remove }) });
+      if ($('sheet').open && notice.isConnected) await openHandoff(item);
+    } catch (err) { notice.textContent = err.message; }
+  };
+  const rows = dependencies.map((dependency) => el('li', {},
+    el('button', { class: 'chip', onclick: () => openHandoff({ repo: dependency.projectId, id: dependency.id, title: dependency.title }) },
+      `${dependency.projectId} · ${dependency.title}`),
+    el('span', { class: 'soft' }, label(dependency.status.replaceAll('_', ' '))),
+    canEdit ? el('button', { class: 'chip', onclick: () => change(dependency, true) }, 'Remove') : null));
+  const editor = el('div', { class: 'actions' });
+  if (canEdit) editor.append(el('button', { class: 'chip', onclick: async () => {
+    try {
+      const inbox = await request('', '/workspace/inbox');
+      const items = inbox.handoffs.filter((candidate) => candidate.id !== task.id && !dependencies.some((dependency) => dependency.id === candidate.id));
+      if (!items.length) { notice.textContent = 'No other open handoffs are available.'; return; }
+      const select = el('select', { class: 'chip', 'aria-label': 'Prerequisite handoff' },
+        ...items.map((candidate) => el('option', { value: candidate.id }, `${candidate.repo} · ${candidate.title}`)));
+      editor.replaceChildren(select, el('button', { class: 'chip', onclick: () => {
+        const selected = items.find((candidate) => candidate.id === select.value);
+        if (selected) void change({ projectId: selected.repo, id: selected.id }, false);
+      } }, 'Save prerequisite'));
+    } catch (err) { notice.textContent = err.message; }
+  } }, 'Add prerequisite'));
+  return [el('div', {}, el('h3', {}, 'Prerequisites'),
+    task.waitingOnDependencies ? el('p', { class: 'soft' }, 'Waiting for prerequisite handoffs to finish.') : null,
+    rows.length ? el('ul', {}, ...rows) : null, editor, notice)];
 }
 
 function handoffWork(item, task, prefix) {

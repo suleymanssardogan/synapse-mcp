@@ -13,5 +13,8 @@ export function buildBlockedWork(storage: StoragePort, repos: readonly string[],
       .map((item) => ({ repo, id: item.id, title: item.title, since: item.createdAt })))),
     handoffs: sort(repos.flatMap((repo) => storage.listOpenHandoffs(repo).filter((task) => task.status === 'in_progress' && task.updatedAt <= taskBefore)
       .map((task) => ({ repo, id: task.id, title: task.title, assignee: task.assignee?.name, since: task.updatedAt })))),
+    dependencies: sort(repos.flatMap((repo) => storage.listOpenHandoffs(repo)
+      .filter((task) => storage.listHandoffDependencies(task.id).some((dependency) => dependency.status !== 'done'))
+      .map((task) => ({ repo, id: task.id, title: task.title, since: task.updatedAt })))),
   };
 }
