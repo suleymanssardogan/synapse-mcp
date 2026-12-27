@@ -1036,7 +1036,9 @@ export class SqliteStorage implements StoragePort {
     return this.withTransaction(() => {
       const busy = this.listActiveWips(projectId).some((claim) => claim.files.includes(file));
       this.advanceFileQueue(projectId, file, busy);
-      this.db.prepare('INSERT OR IGNORE INTO file_queue (project_id, file, member_id) VALUES (?, ?, ?)').run(projectId, file, memberId);
+      this.db.prepare(`INSERT INTO file_queue (project_id, file, member_id, enqueued_at) VALUES (?, ?, ?, ?)
+        ON CONFLICT(project_id, file, member_id) DO UPDATE SET enqueued_at = COALESCE(file_queue.enqueued_at, excluded.enqueued_at)`)
+        .run(projectId, file, memberId, nowIso());
       this.advanceFileQueue(projectId, file, busy);
       return this.listFileQueue(projectId, memberId).find((item) => item.file === file)!;
     });
@@ -1053,6 +1055,14 @@ export class SqliteStorage implements StoragePort {
       WHERE q.project_id = ? AND m.revoked_at IS NULL AND (q.offer_until IS NULL OR q.offer_until > ?)
     ) WHERE member_id = ?`).all(projectId, nowIso(), memberId) as SqlRow[];
     return rows.map((row) => ({ file: String(row.file), position: Number(row.position), offerUntil: row.offer_until ? String(row.offer_until) : undefined }));
+  }
+
+  listAgedFileQueues(projectId: string, before: string) {
+    const rows = this.db.prepare(`SELECT q.file, COUNT(*) AS waiting, MIN(q.enqueued_at) AS since
+      FROM file_queue q JOIN members m ON m.id = q.member_id
+      WHERE q.project_id = ? AND q.offer_until IS NULL AND m.revoked_at IS NULL
+      GROUP BY q.file HAVING MIN(q.enqueued_at) <= ? ORDER BY since, q.file`).all(projectId, before) as SqlRow[];
+    return rows.map((row) => ({ file: String(row.file), waiting: Number(row.waiting), since: String(row.since) }));
   }
 
   sweepFileQueue(projectId: string) {

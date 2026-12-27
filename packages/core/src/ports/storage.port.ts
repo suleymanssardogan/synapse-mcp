@@ -311,6 +311,7 @@ export interface StoragePort extends GraphPort, TeamPort, InsightPort, WaitPort 
   joinFileQueue(projectId: string, file: string, memberId: string): FileQueueEntry;
   leaveFileQueue(projectId: string, file: string, memberId: string): void;
   listFileQueue(projectId: string, memberId: string): FileQueueEntry[];
+  listAgedFileQueues(projectId: string, before: string): Array<{ file: string; waiting: number; since: string }>;
   sweepFileQueue(projectId: string): Array<{ memberId: string; file: string; offerUntil: string }>;
   releaseOwnedFile(projectId: string, memberName: string, file: string): WipClaim[];
   expireStaleWips(projectId?: string): number;

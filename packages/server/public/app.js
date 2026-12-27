@@ -87,6 +87,7 @@ async function start() {
   $('inbox-tab').hidden = !workspace;
   $('clients-tab').hidden = !workspace;
   $('notifications-tab').hidden = !workspace || !me.personal;
+  $('blocked-tab').hidden = !workspace;
   showView('now');
   listen();
   timer = setInterval(safeRefresh, 15000); // leases expire without an event
@@ -103,6 +104,7 @@ async function refresh() {
   render();
   if (!$('view-inbox').hidden) await refreshInbox();
   if (!$('view-clients').hidden) await refreshClients();
+  if (!$('view-blocked').hidden) await refreshBlockedWork();
   if (workspace && me.personal) await refreshNotifications();
 }
 
@@ -173,12 +175,7 @@ async function refreshInbox() {
     if (handoffs.length) groups.push(group('Handoffs', handoffs.map((h) => item(h.title,
       `${h.fromRepo ? `${h.fromRepo} → ` : ''}${h.repo} · ${h.to}${h.pullRequestState ? ` · PR ${h.pullRequestState}` : ''}`, () => openHandoff(h)))));
     if (!mine && inbox.approvals.length) groups.push(group('Pending approvals', inbox.approvals.map((a) => item(a.title,
-      `${a.repo} · ${a.kind}`, async () => {
-        await chooseRepo(a.repo);
-        if (selectedRepo !== a.repo) return;
-        showView('review');
-        $(`approval-${a.id}`)?.focus();
-      }))));
+      `${a.repo} · ${a.kind}`, () => openReview(a)))));
     if (inbox.freed.length) groups.push(group('Files now free', inbox.freed.map((f) => item(f.file,
       `${f.repo} · ${time(f.notifiedAt)}`, () => showImpact(f.file, `/repos/${encodeURIComponent(f.repo)}`)))));
     if (inbox.queue?.length) groups.unshift(group('File queue', inbox.queue.map((entry) => item(entry.file,
@@ -187,6 +184,34 @@ async function refreshInbox() {
     fill('inbox', groups, mine ? 'No open handoffs assigned to you or files ready for you.' : 'No open handoffs, pending approvals, or freed files.');
   } catch (err) {
     if (page === navigation) fill('inbox', [], err.message);
+  }
+}
+
+async function openReview(item) {
+  await chooseRepo(item.repo);
+  if (selectedRepo !== item.repo) return;
+  showView('review');
+  $(`approval-${item.id}`)?.focus();
+}
+
+async function refreshBlockedWork() {
+  const page = navigation;
+  try {
+    const work = await request('', '/workspace/blocked-work');
+    if (page !== navigation || $('view-blocked').hidden) return;
+    const item = (title, row, reason, action, onclick) => el('button', { class: 'inbox-item', onclick },
+      el('strong', {}, title), el('span', { class: 'soft' }, `${row.repo} · ${reason} · ${action}`),
+      el('time', { class: 'soft', datetime: row.since }, new Date(row.since).toLocaleString()));
+    const section = (title, items) => items.length ? [el('h2', {}, title), ...items] : [];
+    fill('blocked-work', [
+      ...section('File queues', work.queues.map((row) => item(row.file, row, `${row.waiting} waiting`, 'Open file details',
+        () => showImpact(row.file, `/repos/${encodeURIComponent(row.repo)}`)))),
+      ...section('Pending reviews', work.approvals.map((row) => item(row.title, row, 'Awaiting approval', 'Open review', () => openReview(row)))),
+      ...section('Quiet handoffs', work.handoffs.map((row) => item(row.title, row,
+        row.assignee ? `${row.assignee} · No recent update` : 'No recent update', 'Open handoff', () => openHandoff(row)))),
+    ], 'No long waits or stale work.');
+  } catch (err) {
+    if (page === navigation && !$('view-blocked').hidden) fill('blocked-work', [], err.message);
   }
 }
 
@@ -667,6 +692,7 @@ function showView(name) {
   if (name === 'inbox') void refreshInbox();
   if (name === 'clients') void refreshClients();
   if (name === 'notifications') void refreshNotifications();
+  if (name === 'blocked') void refreshBlockedWork();
 }
 function movePill() {
   const tab = document.querySelector('#tabs [aria-selected=true]');
