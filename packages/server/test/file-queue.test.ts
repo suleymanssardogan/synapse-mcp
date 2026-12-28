@@ -25,6 +25,11 @@ it('offers a file in FIFO order, skips an expired offer, and preserves the holde
     expect((await post(second, '/file-release', { file: 'a.ts' })).json().changed).toBe(0);
     expect((await post(holder, '/file-release', { file: 'a.ts' })).json().changed).toBe(1);
     expect(storage.listActiveWips('web')).toMatchObject([{ expiresAt: initial.expiresAt, files: ['b.ts'] }]);
+    const resolution = await app.inject({ url: '/repos/web/api/v1/conflict-resolution?file=a.ts',
+      headers: { authorization: `Bearer ${first.token}` } });
+    expect(resolution.json()).toMatchObject({
+      holders: [], lastEnding: { memberId: 'holder', branch: 'feat/a', reason: 'released' }, merged: [],
+    });
     expect(storage.sweepFileQueue('web')).toMatchObject([{ memberId: first.member.id, file: 'a.ts' }]);
     expect((await reserve(third)).json()).toMatchObject({ claim: null, queuedFiles: ['a.ts'] });
     vi.setSystemTime(Date.now() + 90_000);

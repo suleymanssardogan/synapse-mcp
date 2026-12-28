@@ -411,7 +411,7 @@ function renderNow(hot) {
   $('conflicts').replaceChildren(...data.conflicts.map((c) =>
     el('div', { class: 'card conflict' },
       el('div', {}, el('b', {}, c.symbols.length ? `${c.file}: ${c.symbols.join(', ')}` : c.file), el('div', { class: 'soft' }, `Talk to each other before merging: ${list(c.members)}`)),
-      el('button', { class: 'chip', onclick: () => showImpact(c.file) }, 'What it affects'))));
+      el('button', { class: 'chip', onclick: () => showImpact(c.file) }, 'Resolve overlap'))));
 
   const people = [...new Set([...data.activeWips.map((w) => w.memberId), ...data.activeSessions.map((s) => s.memberId), ...data.members.map((m) => m.name)])];
   fill('people', people.map((name) => {
@@ -455,7 +455,21 @@ async function showSheet(title, load, renderContent) {
 }
 
 function showImpact(file, prefix = repoPrefix()) {
-  return showSheet(file, () => request(prefix, `/graph/impact?kind=file&refId=${encodeURIComponent(file)}&depth=3`), (res) => [
+  const query = encodeURIComponent(file);
+  return showSheet(file, () => Promise.all([
+    request(prefix, `/graph/impact?kind=file&refId=${query}&depth=3`),
+    request(prefix, `/conflict-resolution?file=${query}`),
+  ]), ([res, resolution]) => [
+    el('p', {}, resolution.holders.length
+      ? 'Coordinate with the current holders before editing the same code.'
+      : 'This file has no active holder. Check the latest branch and reserve the file before editing.'),
+    ...resolution.holders.map((holder) => el('p', { class: 'soft' },
+      `${holder.member} · ${holder.agent} · ${holder.branch} · ${holder.symbols.join(', ') || 'Whole file'} · until ${time(holder.expiresAt)}`)),
+    resolution.lastEnding && el('p', { class: 'soft' },
+      `${resolution.lastEnding.memberId} · ${resolution.lastEnding.branch} · ${resolution.lastEnding.reason} ${time(resolution.lastEnding.at)}`),
+    ...resolution.merged.map((pr) => el('p', {}, el('a', { href: pr.url, target: '_blank', rel: 'noreferrer' }, `Merged PR · ${pr.headBranch}`))),
+    workspace && resolution.continuation && el('button', { class: 'chip', onclick: () => openHandoff(resolution.continuation) },
+      `Continuation · ${resolution.continuation.title}`),
     ...(me.personal ? [fileQueueControls(file, prefix)] : []),
     res.impacted.length
       ? el('ul', {}, ...res.impacted.map((i) => el('li', {}, el('span', {}, i.node.label), el('span', { class: 'badge' }, i.node.kind))))
