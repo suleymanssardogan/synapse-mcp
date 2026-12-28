@@ -112,6 +112,29 @@ export class SqliteStorage implements StoragePort {
     return this.getHubState(':workspace', 'owner');
   }
 
+  recordCheckoutSetup(projectId: string, memberId: string, checkoutId: string, tools: string[]): void {
+    this.db.prepare(`INSERT INTO checkout_setup (project_id, member_id, checkout_id, tools_json, verified_at)
+      VALUES (?, ?, ?, ?, ?) ON CONFLICT(project_id, member_id, checkout_id)
+      DO UPDATE SET tools_json = excluded.tools_json, verified_at = excluded.verified_at`)
+      .run(projectId, memberId, checkoutId, JSON.stringify(tools), nowIso());
+  }
+
+  recordCheckoutFirstHook(projectId: string, memberId: string, checkoutId: string, client: string, observedAt = nowIso()): void {
+    this.db.prepare(`UPDATE checkout_setup SET first_client = ?, first_hook_at = ?
+      WHERE project_id = ? AND member_id = ? AND checkout_id = ? AND first_hook_at IS NULL`)
+      .run(client, observedAt, projectId, memberId, checkoutId);
+  }
+
+  listCheckoutSetups(projectId: string, memberId: string): ReturnType<StoragePort['listCheckoutSetups']> {
+    const rows = this.db.prepare(`SELECT * FROM checkout_setup WHERE project_id = ? AND member_id = ?
+      ORDER BY verified_at DESC`).all(projectId, memberId) as SqlRow[];
+    return rows.map((row) => ({
+      checkoutId: String(row.checkout_id), tools: JSON.parse(String(row.tools_json)) as string[],
+      verifiedAt: String(row.verified_at), firstClient: row.first_client ? String(row.first_client) : undefined,
+      firstHookAt: row.first_hook_at ? String(row.first_hook_at) : undefined,
+    }));
+  }
+
   recordHookObservation(projectId: string, item: HookObservation): void {
     this.db.prepare(`INSERT INTO hook_observations (project_id, member_key, member_id, agent_id, client, event, strict, last_seen_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
