@@ -517,6 +517,11 @@ export function createWorkspaceServer(options: WorkspaceServerOptions): FastifyI
     storage.setHubState(workspace.membershipScope, noticePreferenceKey(req.member.id, body.repo), body.mode);
     return body;
   });
+  app.get('/api/v1/workspace/checkout-setup', { preHandler: authenticate }, async (req: AuthedRequest) => {
+    const members = storage.listMembers(workspace.membershipScope);
+    return visibleRepos(req).flatMap((repo) => members.filter((member) => workspace.access(repo, { member }))
+      .flatMap((member) => storage.listCheckoutSetups(repo, member.id).map((setup) => ({ repo, member: member.name, ...setup }))));
+  });
   app.get('/api/v1/workspace/clients', { preHandler: authenticate }, async (req: AuthedRequest) => {
     const visible = visibleRepos(req);
     const members = storage.listMembers(workspace.membershipScope).filter((member) =>
@@ -870,10 +875,24 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
     });
 
     const checkoutReportKey = (memberId: string, checkoutId: string) => `checkout-hook:${memberId}:${checkoutId}`;
+    if (workspace) api.post('/checkout-setup', async (req: AuthedRequest, reply) => {
+      if (!req.member || req.reviewRepo || req.repoRole === 'guest') return forbidden(reply, 'Use your personal workspace key with write access');
+      const { checkoutId, tools } = z.object({
+        checkoutId: WorkspaceIdSchema, tools: z.array(HookObservationSchema.shape.client).min(1).max(6),
+      }).parse(req.body);
+      storage.recordCheckoutSetup(projectId, req.member.id, checkoutId, [...new Set(tools)]);
+      const existing = storage.getHubState(projectId, checkoutReportKey(req.member.id, checkoutId));
+      if (existing) {
+        const report = JSON.parse(existing) as { client: string; lastSeenAt: string };
+        storage.recordCheckoutFirstHook(projectId, req.member.id, checkoutId, report.client, report.lastSeenAt);
+      }
+      return { ok: true };
+    });
     if (workspace) api.post('/hook-observations', async (req: AuthedRequest) => {
       const item = bindIdentity(req, HookObservationSchema.parse(req.body));
       storage.recordHookObservation(projectId, { ...item, memberKey: req.member?.id ?? `shared:${item.memberId}` });
       if (req.member && item.checkoutId && item.event === 'before') {
+        storage.recordCheckoutFirstHook(projectId, req.member.id, item.checkoutId, item.client);
         storage.setHubState(projectId, checkoutReportKey(req.member.id, item.checkoutId), JSON.stringify({
           client: item.client, lastSeenAt: new Date().toISOString(),
         }));

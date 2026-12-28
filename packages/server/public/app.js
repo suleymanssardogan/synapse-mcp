@@ -10,6 +10,7 @@ let workspace;
 let selectedRepo;
 let navigation = 0;
 let sheetRequest = 0;
+let clientFocus;
 let inboxScope = 'mine';
 let seenNotices;
 
@@ -220,15 +221,35 @@ async function refreshBlockedWork() {
 async function refreshClients() {
   const page = navigation;
   try {
-    const result = await request('', '/workspace/clients');
+    const [result, checkouts] = await Promise.all([
+      request('', '/workspace/clients'), request('', '/workspace/checkout-setup'),
+    ]);
     if (page !== navigation || $('view-clients').hidden) return;
     const names = { claude: 'Claude Code', copilot: 'GitHub Copilot', 'claude-compatible': 'Claude Code / Copilot shared hook',
       cursor: 'Cursor', codex: 'Codex', gemini: 'Gemini CLI', devin: 'Devin' };
     const events = { before: 'Before edit', after: 'After edit', end: 'Session ended' };
     const activeMembers = new Set(result.clients.map((client) => client.memberId));
     const withoutReport = result.members.filter((member) => !activeMembers.has(member));
+    const focused = clientFocus && result.clients.filter((sample) => sample.repo === selectedRepo
+      && sample.memberId === clientFocus.member && (clientFocus.tools.includes(sample.client) || sample.client === 'claude-compatible'
+        && clientFocus.tools.some((tool) => tool === 'claude' || tool === 'copilot')));
     fill('clients', [
-      ...result.clients.map((client) => {
+      ...checkouts.map((checkout) => el('article', { class: 'card' },
+        el('strong', {}, `${checkout.member} · ${checkout.repo}`),
+        el('span', {}, `MCP verified · ${checkout.tools.map((tool) => names[tool] ?? tool).join(', ')}`),
+        el('span', { class: 'soft' }, checkout.firstHookAt
+          ? `First edit hook · ${names[checkout.firstClient] ?? checkout.firstClient} · ${new Date(checkout.firstHookAt).toLocaleString()}`
+          : 'Waiting for the first edit hook'),
+        el('button', { class: 'chip', onclick: async () => {
+          await chooseRepo(checkout.repo);
+          clientFocus = checkout;
+          await refreshClients();
+        } }, 'View client activity'))),
+      ...(focused ? [el('button', { class: 'chip', onclick: () => {
+        clientFocus = undefined;
+        void refreshClients();
+      } }, 'Show all client activity'), ...(!focused.length ? [empty('This checkout has no matching activity yet.')] : [])] : []),
+      ...(focused ?? result.clients).map((client) => {
         const date = new Date(client.lastSeenAt);
         const recent = Date.now() - date.getTime() <= 15 * 60_000;
         return el('article', { class: 'card' },

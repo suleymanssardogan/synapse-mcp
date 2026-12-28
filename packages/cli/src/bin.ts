@@ -212,7 +212,7 @@ workspace.command('bootstrap <url>')
       waitSeconds: opts.wait, strict: opts.strict, onSetup: () => console.log('Open the configured client and try an edit in each checkout so its hook can report.') });
     if (!result.results.length) console.log(`Choose checkouts with --checkout repo=/path. Available: ${result.repos.join(', ')}`);
     for (const row of result.results) {
-      console.log(`${row.projectId} · ${row.cwd} · ${row.error ?? (row.report ? `Hook confirmed (${row.report.client})` : 'Waiting for the first edit hook. Rerun to check again.')}`);
+      console.log(`${row.projectId} · ${row.cwd} · ${row.error ?? (row.report ? `MCP verified · Edit hook confirmed (${row.report.client})` : 'MCP verified · Waiting for the first edit hook. Rerun to check again.')}`);
     }
     if (result.results.some((row) => row.error || !row.report)) process.exitCode = 1;
   });

@@ -28,14 +28,20 @@ it('resumes a partial multi-checkout bootstrap with the same invite and verifies
     const first = await bootstrapWorkspace(opts);
     expect(first.results[0]).toMatchObject({ projectId: 'api', report: null });
     expect(first.results[1]).toMatchObject({ projectId: 'web', error: expect.stringContaining('hooks.json') });
+    const [member] = storage.listMembers(`workspace:${workspaceId}`);
+    expect(storage.listCheckoutSetups('api', member.id)).toMatchObject([{ tools: ['cursor'], verifiedAt: expect.any(String) }]);
+    expect(storage.listCheckoutSetups('web', member.id)).toEqual([]);
     const marker = fs.readFileSync(path.join(api, CHECKOUT_HOOK_ID_FILE), 'utf8');
     await runHook({ hook_event_name: 'PreToolUse', session_id: 'probe', cwd: api, tool_name: 'Write',
       tool_input: { file_path: 'probe.ts' } }, { tool: 'cursor', strict: true });
+    const firstHook = storage.listCheckoutSetups('api', member.id)[0];
+    expect(firstHook).toMatchObject({ firstClient: 'cursor', firstHookAt: expect.any(String) });
     fs.unlinkSync(broken);
     const resumed = await bootstrapWorkspace(opts);
     expect(resumed.results[0]).toMatchObject({ projectId: 'api', report: { client: 'cursor' } });
     expect(resumed.results[1]).toMatchObject({ projectId: 'web', report: null });
     expect(fs.readFileSync(path.join(api, CHECKOUT_HOOK_ID_FILE), 'utf8')).toBe(marker);
+    expect(storage.listCheckoutSetups('api', member.id)[0].firstHookAt).toBe(firstHook.firstHookAt);
     expect(storage.listMembers(`workspace:${workspaceId}`)).toHaveLength(1);
   } finally {
     await app.close();

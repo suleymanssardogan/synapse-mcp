@@ -297,6 +297,11 @@ export interface StoragePort extends GraphPort, TeamPort, InsightPort, WaitPort 
   /** Assigns this database to one workspace. Reopening it for that workspace is idempotent. */
   bindWorkspace(workspaceId: string): void;
   getWorkspaceId(): string | undefined;
+  recordCheckoutSetup(projectId: string, memberId: string, checkoutId: string, tools: string[]): void;
+  recordCheckoutFirstHook(projectId: string, memberId: string, checkoutId: string, client: string, observedAt?: string): void;
+  listCheckoutSetups(projectId: string, memberId: string): Array<{
+    checkoutId: string; tools: string[]; verifiedAt: string; firstClient?: string; firstHookAt?: string;
+  }>;
   recordHookObservation(projectId: string, observation: HookObservation): void;
   listHookObservations(projectId: string): RecordedHookObservation[];
   registerSession(input: RegisterSessionInput): AgentSession;

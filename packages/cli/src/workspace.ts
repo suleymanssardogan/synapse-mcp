@@ -283,6 +283,8 @@ export async function bootstrapWorkspace(opts: { url: string; code?: string; map
       if (setup.skipped.length) throw new Error(setup.skipped.map((file) => `${file.file} (${file.reason})`).join(', '));
       const doctor = await runDoctor(cwd, opts.tools);
       if (!doctor.ok) throw new Error(doctor.checks.filter((item) => !item.pass).map((item) => `${item.name} (${item.detail})`).join(', '));
+      if (!doctor.checks.some((check) => check.name === 'mcp-bridge' && check.pass)) throw new Error('MCP tool discovery was not verified');
+      await request(origin, '/api/v1/checkout-setup', z.object({ ok: z.literal(true) }), { token, body: { checkoutId, tools: opts.tools } });
       results.push({ projectId, cwd, checkoutId, report: null });
     } catch (err) {
       results.push({ projectId, cwd, error: err instanceof Error ? err.message : String(err) });

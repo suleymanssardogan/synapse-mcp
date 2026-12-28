@@ -314,4 +314,16 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
     );
     CREATE INDEX idx_wip_file_releases ON wip_file_releases(project_id, file, released_at);
   ` },
+  { version: 20, sql: `
+    CREATE TABLE checkout_setup (
+      project_id TEXT NOT NULL,
+      member_id TEXT NOT NULL,
+      checkout_id TEXT NOT NULL,
+      tools_json TEXT NOT NULL,
+      verified_at TEXT NOT NULL,
+      first_client TEXT,
+      first_hook_at TEXT,
+      PRIMARY KEY(project_id, member_id, checkout_id)
+    );
+  ` },
 ];
