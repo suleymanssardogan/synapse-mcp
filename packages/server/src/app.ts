@@ -826,6 +826,13 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
       return session;
     });
 
+    api.post('/sessions/:sessionId/claims/status', async (req: AuthedRequest, reply) => {
+      const { sessionId } = z.object({ sessionId: z.string().min(1).max(128) }).parse(req.params);
+      if (!ownsSession(req, sessionId)) return forbidden(reply, 'Session belongs to another member');
+      const { ids } = z.object({ ids: z.array(z.string().min(1).max(128)).max(100) }).parse(req.body);
+      return storage.listSessionClaims(projectId, sessionId, ids);
+    });
+
     api.post('/sessions/:sessionId/heartbeat', async (req: AuthedRequest, reply) => {
       const { sessionId } = req.params as { sessionId: string };
       if (!ownsSession(req, sessionId)) return forbidden(reply, 'Session belongs to another member');
