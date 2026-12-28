@@ -832,6 +832,16 @@ export class SqliteStorage implements StoragePort {
     });
   }
 
+  listSessionClaims(projectId: string, sessionId: string, ids: string[]): WipClaim[] {
+    const rows = this.db.prepare(`SELECT * FROM wip_claims WHERE project_id = ? AND session_id = ?
+      AND id IN (SELECT value FROM json_each(?))`).all(projectId, sessionId, JSON.stringify(ids)) as SqlRow[];
+    const now = nowIso();
+    return rows.map((row) => {
+      const claim = this.mapWip(row);
+      return claim.status === 'active' && claim.expiresAt <= now ? { ...claim, status: 'expired' } : claim;
+    });
+  }
+
   lastFileEnding(projectId: string, file: string): ReturnType<StoragePort['lastFileEnding']> {
     const row = this.db.prepare(`
       SELECT member_id, branch, reason, at FROM (

@@ -25,7 +25,7 @@ export function createSynapseMcpServer(bridge: BridgeService): McpServer {
 
   server.tool(
     'resume_session',
-    'Register/resume this agent session, flush offline outbox, check branch drift, and fetch delta team pulse.',
+    'Register/resume this agent session, flush offline outbox, check branch drift, review expired reservations and local checkpoint drafts, and fetch delta team pulse.',
     {
       verbosity: VerbositySchema.optional(),
       maxTokens: z.number().int().min(100).max(8000).optional(),
@@ -151,7 +151,7 @@ export function createSynapseMcpServer(bridge: BridgeService): McpServer {
 
   server.tool(
     'save_handoff_checkpoint',
-    'Save the continuation card for an assigned workspace handoff. Use get_context_detail(kind=handoff) from the destination repository to resume.',
+    'Save the continuation card for an assigned workspace handoff. A connection failure keeps a local draft for review in resume_session.',
     {
       handoffId: z.string().min(1), expectedVersion: z.number().int().positive(),
       checkpoint: HandoffCheckpointSchema.extend({ files: HandoffCheckpointSchema.shape.files.unwrap().optional() }),

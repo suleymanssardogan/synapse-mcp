@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { PulseData } from '@synapse-mcp/core';
+import { HandoffCheckpoint, PulseData } from '@synapse-mcp/core';
 
 export interface OutboxEntry {
   id: string;
@@ -12,12 +12,21 @@ export interface OutboxEntry {
   error?: string;
 }
 
+export interface CheckpointDraft {
+  id: string;
+  handoffId: string;
+  expectedVersion: number;
+  checkpoint: HandoffCheckpoint;
+  savedLocallyAt: string;
+}
+
 export interface LocalSessionState {
   sessionId: string;
   lastSeenSeq: number;
   activeClaimIds: string[];
   lastBranch?: string;
   cachedPulse?: PulseData;
+  checkpointDrafts: CheckpointDraft[];
   outbox: OutboxEntry[];
   deadLetter: OutboxEntry[];
   updatedAt: string;
@@ -115,6 +124,7 @@ export class SessionStore {
         sessionId: `sess_${randomUUID().slice(0, 10)}`,
         lastSeenSeq: 0,
         activeClaimIds: [],
+        checkpointDrafts: [],
         outbox: [],
         deadLetter: [],
         updatedAt: new Date().toISOString(),
@@ -131,6 +141,7 @@ export class SessionStore {
         activeClaimIds: parsed.activeClaimIds ?? [],
         lastBranch: parsed.lastBranch,
         cachedPulse: parsed.cachedPulse,
+        checkpointDrafts: parsed.checkpointDrafts ?? [],
         outbox: parsed.outbox ?? [],
         deadLetter: parsed.deadLetter ?? [],
         updatedAt: parsed.updatedAt ?? new Date().toISOString(),
@@ -140,6 +151,7 @@ export class SessionStore {
         sessionId: `sess_${randomUUID().slice(0, 10)}`,
         lastSeenSeq: 0,
         activeClaimIds: [],
+        checkpointDrafts: [],
         outbox: [],
         deadLetter: [],
         updatedAt: new Date().toISOString(),
@@ -152,7 +164,7 @@ export class SessionStore {
   save(state: LocalSessionState): void {
     const next: LocalSessionState = { ...state, updatedAt: new Date().toISOString() };
     const tmp = `${this.filePath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(tmp, this.filePath);
   }
 

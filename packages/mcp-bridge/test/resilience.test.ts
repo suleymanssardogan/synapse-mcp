@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SqliteStorage } from '@synapse-mcp/storage-sqlite';
-import { createHubServer } from '@synapse-mcp/server';
+import { createHubServer, createWorkspaceServer } from '@synapse-mcp/server';
 import { BridgeService } from '@synapse-mcp/mcp-bridge';
 
 const AGENT = 'agent-token-0123456789abcdef';
@@ -80,6 +80,45 @@ describe('mcp-bridge resilience regressions from code review', () => {
     expect(resumed.flushedOutboxCount).toBe(2);
     expect(resumed.deadLetteredCount).toBe(1);
     expect(storage.queryContext('p', 'offline bug').lessons).toHaveLength(1);
+  });
+
+  it('reports expired claims and preserves a private draft until a versioned save succeeds', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    cleanups.push(() => vi.useRealTimers());
+    const storage = new SqliteStorage();
+    cleanups.push(() => storage.close());
+    const workspaceId = '1f4d483e-900c-4eba-acaf-af2131f65d99';
+    const { member, token } = storage.redeemInvite(`workspace:${workspaceId}`, storage.createInvite(`workspace:${workspaceId}`, 'm').code);
+    const start = async (port = 0) => {
+      const app = createWorkspaceServer({ storage, workspaceId, name: 'Recovery', repos: ['p'], agentToken: AGENT, adminToken: ADMIN });
+      cleanups.push(() => app.close());
+      return { app, origin: await app.listen({ host: '127.0.0.1', port }) };
+    };
+    const first = await start();
+    const b = bridge(tmp(), `${first.origin}/repos/p`, { token });
+    await b.resumeSession();
+    const { claim } = await b.claimWip({ files: ['src/a.ts'], branch: 'feat/a', intent: 'Edit', ttlSeconds: 60 });
+    const task = storage.createHandoff({ projectId: 'p', title: 'Finish a', summary: 'Continue edit', assignee: member,
+      fromAgent: 'agent-x', fromMemberId: 'm', toRole: 'dev' });
+    const started = storage.workOnHandoff({ projectId: 'p', handoffId: task.id, expectedVersion: task.version,
+      member, change: { branch: 'feat/a' } });
+    const checkpoint = { files: ['src/a.ts'], nextStep: 'Run the suite', decisions: [], tests: [] };
+    await first.app.close();
+    expect(await b.saveHandoffCheckpoint(task.id, started.version, checkpoint)).toMatchObject({ savedLocally: true });
+    expect((await b.resumeSession()).checkpointRecovery?.drafts).toHaveLength(1);
+    vi.setSystemTime(Date.now() + 61_000);
+    await start(Number(new URL(first.origin).port));
+    const resumed = await b.resumeSession();
+    expect(resumed.claimRecovery?.expired).toEqual([{ claimId: claim.id, branch: 'feat/a', filesToReserve: ['src/a.ts'] }]);
+    expect(resumed.checkpointRecovery?.drafts[0].content).toContain('Run the suite');
+    expect(storage.getHandoff('p', task.id)?.checkpoint).toBeUndefined();
+
+    const changed = storage.saveHandoffCheckpoint({ projectId: 'p', handoffId: task.id, expectedVersion: started.version,
+      memberId: member.id, actorName: 'm', admin: false, checkpoint: { ...checkpoint, nextStep: 'Review the new change' } });
+    await expect(b.saveHandoffCheckpoint(task.id, started.version, checkpoint)).rejects.toMatchObject({ statusCode: 409 });
+    expect(b.getLocalState().checkpointDrafts).toHaveLength(1);
+    expect(await b.saveHandoffCheckpoint(task.id, changed.version, checkpoint)).toMatchObject({ savedLocally: false });
+    expect(b.getLocalState().checkpointDrafts).toEqual([]);
   });
 
   it('#10 two concurrent bridges with the same agentId get distinct sessions; a later one resumes the first', async () => {

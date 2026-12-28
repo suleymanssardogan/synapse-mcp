@@ -12,6 +12,7 @@ import {
   GraphScope,
   HandoffStatus,
   HandoffCheckpoint,
+  HandoffCheckpointSchema,
   PrivacyGuard,
   PrivacyMode,
   PromptSanitizer,
@@ -43,6 +44,12 @@ export interface BridgeServiceOptions {
   defaultSprintId?: string;
   sessionKey?: string;
   circuitBreakerMaxCalls?: number;
+}
+
+interface ClaimRecovery {
+  expired: Array<{ claimId: string; branch: string; filesToReserve: string[] }>;
+  unconfirmedClaimIds: string[];
+  nextStep: string;
 }
 
 export class BridgeService {
@@ -94,7 +101,8 @@ export class BridgeService {
 
     let flushedOutboxCount = 0;
     let deadLetteredCount = 0;
-    const remaining = [];
+    const failed: LocalSessionState['deadLetter'] = [];
+    const remaining = new Set<string>();
     for (const item of state.outbox) {
       try {
         await this.client.request(item.method, item.endpoint, item.body);
@@ -102,19 +110,64 @@ export class BridgeService {
       } catch (err) {
         if (isHubNetworkError(err)) {
           // Transient connectivity error: keep in outbox for next reconnect
-          remaining.push(item);
+          remaining.add(item.id);
         } else if (err instanceof SynapseError && err.statusCode >= 400 && err.statusCode < 500) {
           // Permanent client/validation error (poison message): move to dead-letter queue
-          state.deadLetter.push({ ...item, error: `${err.code}: ${err.message}` });
+          failed.push({ ...item, error: `${err.code}: ${err.message}` });
           deadLetteredCount += 1;
         } else {
-          remaining.push(item);
+          remaining.add(item.id);
         }
       }
     }
-    state.outbox = remaining;
-    this.sessionStore.save(state);
+    const attempted = new Set(state.outbox.map((item) => item.id));
+    this.mutateLocalState((current) => {
+      current.outbox = current.outbox.filter((item) => !attempted.has(item.id) || remaining.has(item.id));
+      const alreadyDead = new Set(current.deadLetter.map((item) => item.id));
+      current.deadLetter.push(...failed.filter((item) => !alreadyDead.has(item.id)));
+    });
     return { flushedOutboxCount, deadLetteredCount };
+  }
+
+  private async checkClaims(state: LocalSessionState, pulse: PulseData, branch: string) {
+    const active = pulse.activeWips.filter((claim) => claim.sessionId === state.sessionId);
+    const activeIds = new Set(active.map((claim) => claim.id));
+    const missing = [...new Set(state.activeClaimIds)].filter((id) => !activeIds.has(id));
+    const records = new Map<string, WipClaim>();
+    for (let offset = 0; offset < missing.length; offset += 100) {
+      const rows = await this.client.request<WipClaim[]>('POST', `/api/v1/sessions/${encodeURIComponent(state.sessionId)}/claims/status`, {
+        ids: missing.slice(offset, offset + 100),
+      }).catch((err: unknown) => {
+        if (err instanceof SynapseError && err.statusCode === 404) return [];
+        throw err;
+      });
+      for (const claim of rows) records.set(claim.id, claim);
+    }
+    const reserved = new Set(active.filter((claim) => claim.branch === branch).flatMap((claim) => claim.files));
+    const expired = missing.flatMap((id) => {
+      const claim = records.get(id);
+      if (claim?.status !== 'expired') return [];
+      const filesToReserve = claim.files.filter((file) => claim.branch !== branch || !reserved.has(file));
+      return filesToReserve.length ? [{ claimId: id, branch: claim.branch, filesToReserve }] : [];
+    });
+    const unconfirmedClaimIds = missing.filter((id) => !records.has(id));
+    const resolved = new Set(missing.filter((id) => records.get(id)?.status === 'released'
+      || records.get(id)?.status === 'expired' && !expired.some((claim) => claim.claimId === id)));
+    const recovery: ClaimRecovery | undefined = expired.length || unconfirmedClaimIds.length ? {
+      expired, unconfirmedClaimIds,
+      nextStep: 'Check the branch and current holders. Use a strict edit hook to reserve each listed file before editing. Verify unconfirmed claim IDs with the Hub.',
+    } : undefined;
+    return { resolved, recovery };
+  }
+
+  private pendingCheckpointRecovery(state: LocalSessionState) {
+    return state.checkpointDrafts.length ? {
+      drafts: state.checkpointDrafts.map(({ id, handoffId, expectedVersion, checkpoint, savedLocallyAt }) => ({
+        id, handoffId, expectedVersion, savedLocallyAt,
+        content: PromptSanitizer.wrapUntrustedData('local_checkpoint_draft', checkpoint, 32_000),
+      })),
+      nextStep: 'Open each handoff and compare the saved card with the local draft. Save the combined card with the current version.',
+    } : undefined;
   }
 
   async resumeSession(params: { verbosity?: Verbosity; maxTokens?: number } = {}): Promise<{
@@ -124,6 +177,8 @@ export class BridgeService {
     deadLetteredCount: number;
     degradedOffline: boolean;
     pulseText: string;
+    claimRecovery?: ClaimRecovery;
+    checkpointRecovery?: ReturnType<BridgeService['pendingCheckpointRecovery']>;
   }> {
     this.breaker.checkAndRecord(`${this.getSessionId()}:resume_session`);
     const state = this.sessionStore.load();
@@ -148,14 +203,16 @@ export class BridgeService {
         `/api/v1/pulse?sinceSeq=${state.lastSeenSeq}`,
       );
 
-      const refreshedState = this.sessionStore.load();
-      refreshedState.lastSeenSeq = pulse.latestSeq;
-      refreshedState.lastBranch = git.branch;
-      refreshedState.cachedPulse = pulse;
-      this.sessionStore.save(refreshedState);
-
       await this.client.request('POST', `/api/v1/sessions/${state.sessionId}/heartbeat`, {
         lastSeenSeq: pulse.latestSeq,
+      });
+
+      const { resolved, recovery } = await this.checkClaims(state, pulse, git.branch);
+      const refreshedState = this.mutateLocalState((current) => {
+        current.lastSeenSeq = pulse.latestSeq;
+        current.lastBranch = git.branch;
+        current.cachedPulse = pulse;
+        current.activeClaimIds = current.activeClaimIds.filter((id) => !resolved.has(id));
       });
 
       return {
@@ -164,6 +221,8 @@ export class BridgeService {
         flushedOutboxCount,
         deadLetteredCount,
         degradedOffline: false,
+        claimRecovery: recovery,
+        checkpointRecovery: this.pendingCheckpointRecovery(refreshedState),
         pulseText: ContextBudgeter.formatPulse(pulse, params),
       };
     } catch (err) {
@@ -188,6 +247,7 @@ export class BridgeService {
         flushedOutboxCount: 0,
         deadLetteredCount: 0,
         degradedOffline: true,
+        checkpointRecovery: this.pendingCheckpointRecovery(this.sessionStore.load()),
         pulseText: ContextBudgeter.formatPulse(fallbackPulse, params),
       };
     }
@@ -267,9 +327,10 @@ export class BridgeService {
       ttlSeconds: params.ttlSeconds,
     });
 
-    state.activeClaimIds = [...new Set([...state.activeClaimIds, result.claim.id])];
-    state.lastBranch = branch;
-    this.sessionStore.save(state);
+    this.mutateLocalState((current) => {
+      current.activeClaimIds = [...new Set([...current.activeClaimIds, result.claim.id])];
+      current.lastBranch = branch;
+    });
     return result;
   }
 
@@ -281,8 +342,9 @@ export class BridgeService {
       'DELETE',
       `/api/v1/wip/${claimId}?actorId=${encodeURIComponent(this.options.agentId)}&sessionId=${encodeURIComponent(state.sessionId)}`,
     );
-    state.activeClaimIds = state.activeClaimIds.filter((id) => id !== claimId);
-    this.sessionStore.save(state);
+    this.mutateLocalState((current) => {
+      current.activeClaimIds = current.activeClaimIds.filter((id) => id !== claimId);
+    });
     return released;
   }
 
@@ -392,10 +454,30 @@ export class BridgeService {
   async saveHandoffCheckpoint(handoffId: string, expectedVersion: number, checkpoint: Omit<HandoffCheckpoint, 'files'> & { files?: string[] }) {
     this.breaker.checkAndRecord(`${this.getSessionId()}:save_handoff_checkpoint`);
     const files = checkpoint.files ?? readGitSnapshot(this.options.repoRoot).modifiedFiles.slice(0, 40);
-    const task = await this.client.request<AgentHandoff>('PUT', `/api/v1/handoffs/${encodeURIComponent(handoffId)}/checkpoint`, {
-      expectedVersion, checkpoint: { ...checkpoint, files: normalizeRepoPaths(files) },
+    const clean = HandoffCheckpointSchema.parse({
+      files: normalizeRepoPaths(files),
+      nextStep: this.privacy.sanitizeText(checkpoint.nextStep),
+      decisions: checkpoint.decisions.map((decision) => this.privacy.sanitizeText(decision)),
+      tests: checkpoint.tests.map((test) => ({ ...test, name: this.privacy.sanitizeText(test.name) })),
     });
-    return { handoffId: task.id, version: task.version, savedAt: task.checkpoint?.savedAt };
+    const currentDraft = this.sessionStore.load().checkpointDrafts.find((draft) => draft.handoffId === handoffId);
+    try {
+      const task = await this.client.request<AgentHandoff>('PUT', `/api/v1/handoffs/${encodeURIComponent(handoffId)}/checkpoint`, {
+        expectedVersion, checkpoint: clean,
+      });
+      if (currentDraft) this.mutateLocalState((state) => {
+        state.checkpointDrafts = state.checkpointDrafts.filter((draft) => draft.id !== currentDraft.id);
+      });
+      return { handoffId: task.id, version: task.version, savedAt: task.checkpoint?.savedAt, savedLocally: false };
+    } catch (err) {
+      if (!isHubNetworkError(err)) throw err;
+      const draft = { id: randomUUID(), handoffId, expectedVersion, checkpoint: clean, savedLocallyAt: new Date().toISOString() };
+      this.mutateLocalState((state) => {
+        state.checkpointDrafts = state.checkpointDrafts.filter((entry) => entry.handoffId !== handoffId);
+        state.checkpointDrafts.push(draft);
+      });
+      return { handoffId, savedLocally: true, draftId: draft.id };
+    }
   }
 
   async getHandoffHistory(handoffId: string, before?: number): Promise<string> {
