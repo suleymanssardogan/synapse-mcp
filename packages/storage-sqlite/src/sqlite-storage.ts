@@ -648,7 +648,13 @@ export class SqliteStorage implements StoragePort {
       // Going ahead with a file means no longer waiting for it.
       for (const file of normalizedFiles) this.removeWait(input.projectId, input.memberId, file);
       if (reserve && input.queueMemberId) {
-        for (const file of normalizedFiles) this.leaveFileQueue(input.projectId, file, input.queueMemberId);
+        const recordCompletion = this.db.prepare(`INSERT INTO file_queue_completions (project_id, file, enqueued_at, reserved_at)
+          SELECT project_id, file, enqueued_at, ? FROM file_queue
+          WHERE project_id = ? AND file = ? AND member_id = ? AND enqueued_at IS NOT NULL`);
+        for (const file of normalizedFiles) {
+          recordCompletion.run(updatedAt, input.projectId, file, input.queueMemberId);
+          this.leaveFileQueue(input.projectId, file, input.queueMemberId);
+        }
       }
 
       const claim: WipClaim = {
@@ -2104,6 +2110,38 @@ export class SqliteStorage implements StoragePort {
       .prepare('SELECT value FROM hub_state WHERE project_id = ? AND key = ?')
       .get(projectId, key) as SqlRow | undefined;
     return row && String(row.value);
+  }
+
+  listWeeklyFileActivity(projectId: string, since: string, until: string): ReturnType<StoragePort['listWeeklyFileActivity']> {
+    const rows = this.db.prepare(`
+      WITH warnings AS (
+        SELECT target_id AS file, COUNT(*) AS total FROM audit_events
+        WHERE project_id = ? AND action = 'guard.warned' AND timestamp >= ? AND timestamp <= ?
+        GROUP BY target_id
+      ), completions AS (
+        SELECT file, COUNT(*) AS total,
+          AVG(MAX(0, unixepoch(reserved_at) - unixepoch(enqueued_at))) AS average,
+          MAX(MAX(0, unixepoch(reserved_at) - unixepoch(enqueued_at))) AS longest
+        FROM file_queue_completions WHERE project_id = ? AND reserved_at >= ? AND reserved_at <= ? GROUP BY file
+      ), waiting AS (
+        SELECT file, COUNT(*) AS total, unixepoch(?) - unixepoch(MIN(enqueued_at)) AS oldest
+        FROM file_queue q JOIN members m ON m.id = q.member_id
+        WHERE q.project_id = ? AND (enqueued_at IS NULL OR enqueued_at <= ?)
+          AND (offer_until IS NULL OR offer_until > ?) AND m.revoked_at IS NULL
+        GROUP BY file
+      ), paths AS (
+        SELECT file FROM warnings UNION SELECT file FROM completions UNION SELECT file FROM waiting
+      )
+      SELECT paths.file, warnings.total AS warnings, completions.total AS completed,
+        completions.average, completions.longest, waiting.total AS waiting, waiting.oldest
+      FROM paths LEFT JOIN warnings USING (file) LEFT JOIN completions USING (file) LEFT JOIN waiting USING (file)
+    `).all(projectId, since, until, projectId, since, until, until, projectId, until, until) as SqlRow[];
+    return rows.map((row) => ({
+      file: String(row.file), overlapWarnings: Number(row.warnings ?? 0), completedWaits: Number(row.completed ?? 0),
+      averageWaitSeconds: row.average == null ? null : Math.round(Number(row.average)),
+      longestWaitSeconds: row.longest == null ? null : Number(row.longest),
+      waitingNow: Number(row.waiting ?? 0), oldestCurrentWaitSeconds: row.oldest == null ? null : Number(row.oldest),
+    }));
   }
 
   recentNoticeEvents(projectId: string, sinceIso: string) {

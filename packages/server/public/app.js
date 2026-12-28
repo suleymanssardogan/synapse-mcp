@@ -105,7 +105,7 @@ async function refresh() {
   render();
   if (!$('view-inbox').hidden) await refreshInbox();
   if (!$('view-clients').hidden) await refreshClients();
-  if (!$('view-blocked').hidden) await refreshBlockedWork();
+  if (!$('view-blocked').hidden) await Promise.all([refreshBlockedWork(), refreshWeeklyHotspots()]);
   if (workspace && me.personal) await refreshNotifications();
 }
 
@@ -215,6 +215,31 @@ async function refreshBlockedWork() {
     ], 'No long waits or stale work.');
   } catch (err) {
     if (page === navigation && !$('view-blocked').hidden) fill('blocked-work', [], err.message);
+  }
+}
+
+async function refreshWeeklyHotspots() {
+  const page = navigation;
+  try {
+    const report = await request('', '/workspace/weekly-hotspots');
+    if (page !== navigation || $('view-blocked').hidden) return;
+    const duration = (seconds) => seconds < 60 ? `${seconds} sec`
+      : seconds < 3600 ? `${Math.round(seconds / 60)} min` : `${+(seconds / 3600).toFixed(1)} h`;
+    const row = (entry, description) => el('button', { class: 'inbox-item',
+      onclick: () => showImpact(entry.file, `/repos/${encodeURIComponent(entry.repo)}`) },
+    el('strong', {}, entry.file), el('span', { class: 'soft' }, `${entry.repo} · ${description}`));
+    fill('weekly-hotspots', [
+      el('p', { class: 'soft' }, 'Overlap warnings and completed queues from the last 7 days, plus current queues.'),
+      ...(report.overlaps.length ? [el('h3', {}, 'Repeated overlap warnings'), ...report.overlaps.map((entry) =>
+        row(entry, `${entry.overlapWarnings} warnings`))] : []),
+      ...(report.waits.length ? [el('h3', {}, 'Queue waits'), ...report.waits.map((entry) => row(entry, [
+        entry.completedWaits ? `${entry.completedWaits} reserved · ${duration(entry.averageWaitSeconds)} average` : null,
+        entry.waitingNow ? `${entry.waitingNow} waiting${entry.oldestCurrentWaitSeconds === null ? '' : ` · oldest ${duration(entry.oldestCurrentWaitSeconds)}`}` : null,
+      ].filter(Boolean).join(' · ')))] : []),
+      ...(!report.overlaps.length && !report.waits.length ? [empty('No repeated warnings or measured queue waits.')] : []),
+    ], 'No weekly activity yet.');
+  } catch (err) {
+    if (page === navigation && !$('view-blocked').hidden) fill('weekly-hotspots', [], err.message);
   }
 }
 
@@ -823,7 +848,7 @@ function showView(name) {
   if (name === 'inbox') void refreshInbox();
   if (name === 'clients') void refreshClients();
   if (name === 'notifications') void refreshNotifications();
-  if (name === 'blocked') void refreshBlockedWork();
+  if (name === 'blocked') void Promise.all([refreshBlockedWork(), refreshWeeklyHotspots()]);
 }
 function movePill() {
   const tab = document.querySelector('#tabs [aria-selected=true]');
