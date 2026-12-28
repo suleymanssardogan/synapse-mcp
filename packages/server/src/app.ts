@@ -840,6 +840,27 @@ function registerProject(app: FastifyInstance, options: HubServerOptions, worksp
       name: req.member?.name ?? (req.actorRole === 'admin' ? 'admin' : 'shared agent'),
     }));
 
+    api.get('/conflict-resolution', async (req) => {
+      const file = normalizeRepoPath(z.object({ file: z.string() }).parse(req.query).file);
+      if (!file) throw new z.ZodError([{ code: 'custom', path: ['file'], message: 'Expected a repository file path' }]);
+      const holders = storage.listActiveWips(projectId).filter((claim) => claim.files.includes(file))
+        .map((claim) => ({
+          member: claim.memberId, agent: claim.agentId, branch: claim.branch,
+          symbols: claim.symbols?.[file] ?? [], expiresAt: claim.expiresAt,
+        }));
+      const lastEnding = storage.lastFileEnding(projectId, file);
+      const tasks = storage.listFileHandoffs(projectId, file);
+      const branches = new Set([...holders.map((holder) => holder.branch), lastEnding?.branch]);
+      const continuation = tasks.find((task) => task.checkpoint && task.status !== 'done'
+        && (!task.checkpoint.branch || branches.has(task.checkpoint.branch)));
+      const merged = tasks.filter((task) => task.workPullRequest?.state === 'merged'
+        && branches.has(task.workPullRequest.headBranch)).map((task) => task.workPullRequest);
+      return {
+        holders, lastEnding, merged,
+        continuation: continuation && { id: continuation.id, title: continuation.title, repo: projectId },
+      };
+    });
+
     api.get('/overview', async (req: AuthedRequest) => {
       const overview = buildOverview(storage, projectId, workflowProfile, membershipScope);
       if (workspace?.restricted && req.actorRole !== 'admin') {

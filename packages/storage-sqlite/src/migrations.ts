@@ -304,4 +304,14 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
     INSERT INTO handoff_checkpoint_revisions (handoff_id, checkpoint_json)
       SELECT id, checkpoint_json FROM handoffs WHERE checkpoint_json IS NOT NULL;
   ` },
+  { version: 19, sql: `
+    CREATE TABLE wip_file_releases (
+      project_id TEXT NOT NULL,
+      file TEXT NOT NULL,
+      member_id TEXT NOT NULL,
+      branch TEXT NOT NULL,
+      released_at TEXT NOT NULL
+    );
+    CREATE INDEX idx_wip_file_releases ON wip_file_releases(project_id, file, released_at);
+  ` },
 ];

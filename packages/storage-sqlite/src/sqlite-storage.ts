@@ -705,6 +705,11 @@ export class SqliteStorage implements StoragePort {
           input.claimId,
           current.version,
         );
+      const removed = current.files.filter((file) => !files.includes(file));
+      for (const file of removed) {
+        this.db.prepare('INSERT INTO wip_file_releases VALUES (?, ?, ?, ?, ?)')
+          .run(input.projectId, file, current.memberId, current.branch, updatedAt);
+      }
       const added = files.filter((f) => !current.files.includes(f));
       this.linkStoryToFiles(input.projectId, current.sprintId, current.storyRef, added);
       const touched = files.filter(
@@ -802,6 +807,35 @@ export class SqliteStorage implements StoragePort {
         .run(nextVersion, seq, updatedAt, projectId, claimId, current.version);
       return { ...current, status: 'released', version: nextVersion, seq, updatedAt };
     });
+  }
+
+  lastFileEnding(projectId: string, file: string): ReturnType<StoragePort['lastFileEnding']> {
+    const row = this.db.prepare(`
+      SELECT member_id, branch, reason, at FROM (
+        SELECT member_id, branch, CASE WHEN status = 'released' THEN 'released' ELSE 'expired' END AS reason,
+               CASE WHEN status = 'released' THEN updated_at ELSE expires_at END AS at
+        FROM wip_claims
+        WHERE project_id = ? AND (status <> 'active' OR expires_at <= ?)
+          AND EXISTS (SELECT 1 FROM json_each(files_json) WHERE value = ?)
+        UNION ALL
+        SELECT member_id, branch, 'released', released_at
+        FROM wip_file_releases WHERE project_id = ? AND file = ?
+      ) ORDER BY at DESC LIMIT 1
+    `).get(projectId, nowIso(), file, projectId, file) as SqlRow | undefined;
+    return row && {
+      memberId: String(row.member_id), branch: String(row.branch),
+      reason: row.reason === 'released' ? 'released' : 'expired', at: String(row.at),
+    };
+  }
+
+  listFileHandoffs(projectId: string, file: string): AgentHandoff[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM handoffs WHERE project_id = ?
+        AND (EXISTS (SELECT 1 FROM json_each(related_files_json) WHERE value = ?)
+          OR EXISTS (SELECT 1 FROM json_each(checkpoint_json, '$.files') WHERE value = ?))
+      ORDER BY updated_at DESC
+    `).all(projectId, file, file) as SqlRow[];
+    return rows.map((row) => this.mapHandoff(row));
   }
 
   listActiveWips(projectId: string, sprintId?: string): WipClaim[] {

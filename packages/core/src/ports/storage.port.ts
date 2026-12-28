@@ -308,6 +308,10 @@ export interface StoragePort extends GraphPort, TeamPort, InsightPort, WaitPort 
   /** Replaces what an active claim covers and renews its lease, without ever releasing it. */
   updateWip(input: UpdateWipInput): ClaimWipResult;
   releaseWip(input: ReleaseWipInput): WipClaim;
+  lastFileEnding(projectId: string, file: string): {
+    memberId: string; branch: string; reason: 'released' | 'expired'; at: string;
+  } | undefined;
+  listFileHandoffs(projectId: string, file: string): AgentHandoff[];
   listActiveWips(projectId: string, sprintId?: string): WipClaim[];
   joinFileQueue(projectId: string, file: string, memberId: string): FileQueueEntry;
   leaveFileQueue(projectId: string, file: string, memberId: string): void;
