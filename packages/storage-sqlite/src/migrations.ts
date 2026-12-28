@@ -326,4 +326,13 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       PRIMARY KEY(project_id, member_id, checkout_id)
     );
   ` },
+  { version: 21, sql: `
+    CREATE TABLE file_queue_completions (
+      project_id TEXT NOT NULL,
+      file TEXT NOT NULL,
+      enqueued_at TEXT NOT NULL,
+      reserved_at TEXT NOT NULL
+    );
+    CREATE INDEX idx_queue_completions_project_time ON file_queue_completions(project_id, reserved_at);
+  ` },
 ];

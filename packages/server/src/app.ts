@@ -502,6 +502,22 @@ export function createWorkspaceServer(options: WorkspaceServerOptions): FastifyI
   }));
   app.get('/api/v1/workspace/inbox', { preHandler: authenticate }, async (req: AuthedRequest) =>
     buildWorkspaceInbox(storage, visibleRepos(req), req.reviewRepo ? undefined : req.member));
+  app.get('/api/v1/workspace/weekly-hotspots', { preHandler: authenticate }, async (req: AuthedRequest) => {
+    const until = new Date();
+    const since = new Date(until.getTime() - 7 * 86_400_000).toISOString();
+    const through = until.toISOString();
+    const rows = visibleRepos(req).flatMap((repo) => storage.listWeeklyFileActivity(repo, since, through)
+      .map((row) => ({ repo, ...row })));
+    const byPath = (a: typeof rows[number], b: typeof rows[number]) => a.repo.localeCompare(b.repo) || a.file.localeCompare(b.file);
+    const wait = (row: typeof rows[number]) => Math.max(row.longestWaitSeconds ?? 0, row.oldestCurrentWaitSeconds ?? 0);
+    return {
+      since, through,
+      overlaps: rows.filter((row) => row.overlapWarnings >= 2)
+        .sort((a, b) => b.overlapWarnings - a.overlapWarnings || byPath(a, b)).slice(0, 12),
+      waits: rows.filter((row) => row.completedWaits || row.waitingNow)
+        .sort((a, b) => wait(b) - wait(a) || b.completedWaits - a.completedWaits || b.waitingNow - a.waitingNow || byPath(a, b)).slice(0, 12),
+    };
+  });
   app.get('/api/v1/workspace/blocked-work', { preHandler: authenticate }, async (req: AuthedRequest) =>
     buildBlockedWork(storage, visibleRepos(req)));
   app.get('/api/v1/workspace/events', { preHandler: authenticate }, async (req: AuthedRequest, reply) =>

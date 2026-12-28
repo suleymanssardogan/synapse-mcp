@@ -282,6 +282,10 @@ export interface TeamActivity {
 
 export interface InsightPort {
   getActivity(projectId: string, sinceIso: string): TeamActivity;
+  listWeeklyFileActivity(projectId: string, since: string, until: string): Array<{
+    file: string; overlapWarnings: number; completedWaits: number; averageWaitSeconds: number | null;
+    longestWaitSeconds: number | null; waitingNow: number; oldestCurrentWaitSeconds: number | null;
+  }>;
   recentNoticeEvents(projectId: string, sinceIso: string): Array<Pick<AuditEvent, 'seq' | 'timestamp' | 'summary'>>;
   noticeDigest(projectId: string, sinceIso: string, untilIso: string): Array<{ action: string; count: number }>;
   /** Small values the hub must remember across restarts. */
